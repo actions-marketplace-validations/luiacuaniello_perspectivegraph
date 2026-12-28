@@ -237,13 +237,16 @@ export interface Calibration {
   priorityDiscrimination?: Discrimination | null;
 }
 
-// A lab's latest run on a real AWS account, built into the backend: how this version's rules
-// were checked against AWS - a fact about the engine, not about the estate it reads.
+// A lab's latest run, built into the backend: how this version's rules were checked against
+// a referee - AWS on a real account, or a benchmark someone else built - a fact about the
+// engine, not about the estate it reads.
 export interface LabCheck {
   case: string;
   question: string;
   referee: string;
-  aws: string;
+  // AWS's answer, in a lab AWS settles; answer holds the referee's answer in every lab.
+  aws?: string | null;
+  answer?: string | null;
   engine: string;
   verdict: "agree" | "disagree" | "unsettled";
   note?: string | null;
@@ -252,6 +255,8 @@ export interface LabCheck {
 export interface LabRun {
   lab: string;
   title: string;
+  // Who settles the checks: "AWS", or the benchmark a lab puts the engine to.
+  authority?: string | null;
   command: string;
   region: string;
   engine: string;
@@ -456,6 +461,9 @@ export interface Dashboard {
 export interface GraphData {
   nodes: Node[];
   edges: Edge[];
+  // How many assets the scope holds; the nodes are part of them (a route's neighbourhood,
+  // or a page). Absent from an engine older than the field.
+  total?: number;
 }
 
 export interface EdgeCut {
@@ -474,6 +482,36 @@ export interface WhatIfResult {
 }
 
 const NODE_FIELDS = `id label name account internetExposed exposedPorts exposedManagementPorts crownJewel crownJewelBasis classification secretsScrubbed runtimeAlert severity cvss kev epss resolutionMethod resolutionConfidence resolutionAlias signed slsaLevel sbomComponents`;
+
+// Everything a route carries, for the list and the detail. The commit page asks for the same,
+// so a route opened from it is the route the paths view shows.
+const PATH_FIELDS = `
+      id
+      score
+      runtimeConfirmed
+      directAccess
+      confidence
+      confidenceLabel
+      scoreUpperBound
+      correlatedHops
+      scoreCiLow
+      scoreCiHigh
+      mixtureScore
+      profileScores { profile prior score }
+      priority
+      priorityLabel
+      priorityFactors
+      priorityReason
+      suppressed
+      suppression { reason owner note createdAt expiresAt }
+      firstSeen openForSeconds reopens
+      ticket { id owner status externalUrl }
+      validation { outcome source evidence testedAt }
+      nodes { ${NODE_FIELDS} }
+      steps { edgeType from to probability resolutionMethod resolutionConfidence weightBasis weightConfidence attack { id name tactic tacticId url } }
+      remediations { title kind filename rationale content cut { from to type } }
+      detections { kind title filename rationale content }
+`;
 
 // PATH_LIMIT bounds how many attack paths the dashboard pulls per refresh. The
 // analyzer returns them priority-first, so this is the Top-N a human can actually
@@ -510,33 +548,7 @@ const dashboardQuery = (app?: string) => {
     searchEnabled
     aiEnabled
     applications
-    attackPaths${pathScope} {
-      id
-      score
-      runtimeConfirmed
-      directAccess
-      confidence
-      confidenceLabel
-      scoreUpperBound
-      correlatedHops
-      scoreCiLow
-      scoreCiHigh
-      mixtureScore
-      profileScores { profile prior score }
-      priority
-      priorityLabel
-      priorityFactors
-      priorityReason
-      suppressed
-      suppression { reason owner note createdAt expiresAt }
-      firstSeen openForSeconds reopens
-      ticket { id owner status externalUrl }
-      validation { outcome source evidence testedAt }
-      nodes { ${NODE_FIELDS} }
-      steps { edgeType from to probability resolutionMethod resolutionConfidence weightBasis weightConfidence attack { id name tactic tacticId url } }
-      remediations { title kind filename rationale content cut { from to type } }
-      detections { kind title filename rationale content }
-    }
+    attackPaths${pathScope} { ${PATH_FIELDS} }
     remediationPlan${scope} {
       title kind filename rationale content pathCount riskCovered coveragePct
     }
@@ -593,17 +605,19 @@ export const verifyFix = (title: string, app?: string) => {
 `).then((d) => d.remediationPlan[0]?.verification ?? null);
 };
 
-export const fetchGraph = (app?: string) => {
-  const scope = app ? `(app: ${JSON.stringify(app)})` : "";
-  return gql<{ graph: GraphData }>(`
-  {
-    graph${scope} {
-      nodes { ${NODE_FIELDS} }
-      edges { type from to probability attack { id tactic } }
-    }
-  }
-`).then((d) => d.graph);
-};
+// The graph around some nodes - a route's, for the dashboard: those nodes and the nodes one
+// hop from them, in the application scope if one is given. The server sends only that, so
+// the answer stays small however large the estate is. An engine older than `around` and
+// `total` sends the whole graph instead, which the route view cuts down itself.
+const GRAPH_ELEMENTS = `nodes { ${NODE_FIELDS} } edges { type from to probability attack { id tactic } }`;
+const GRAPH_AROUND = `query Graph($app: String, $around: [String!]) { graph(app: $app, around: $around) { ${GRAPH_ELEMENTS} total } }`;
+const GRAPH_WHOLE = `query Graph($app: String) { graph(app: $app) { ${GRAPH_ELEMENTS} } }`;
+export const fetchGraph = (app: string | undefined, around: string[]) =>
+  orOlderEngine(
+    ["around", "total"],
+    () => gql<{ graph: GraphData }>(GRAPH_AROUND, { app: app ?? null, around }),
+    () => gql<{ graph: GraphData }>(GRAPH_WHOLE, { app: app ?? null }),
+  ).then((d) => d.graph);
 
 // Auth credential. A runtime token set via the login gate (stored in
 // sessionStorage, so it dies with the tab) takes precedence over the build-time
@@ -686,29 +700,83 @@ export interface Me {
   canWrite: boolean;
 }
 
-// CredentialRejected is a 401 from /auth/me: the token this tab holds is wrong, expired or
-// revoked. Distinct from every other failure, which says nothing about the credential.
-export class CredentialRejected extends Error {}
-
-// fetchMe returns null when the answer is unknown - a backend older than /auth/me, or a
-// network failure - so the caller keeps its best guess instead of treating it as a verdict.
-export async function fetchMe(): Promise<Me | null> {
-  const headers: Record<string, string> = { Accept: "application/json" };
-  const token = authToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  let res: Response;
-  try {
-    res = await fetch("/auth/me", { headers });
-  } catch {
-    return null;
+// ApiError is an answer that says no. code is the engine's name for the reason, where it
+// gives one (from 1.44.2): what the page decides from. The message is for the reader.
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
   }
-  if (res.status === 401) throw new CredentialRejected("credential not accepted");
-  if (!res.ok) return null;
+}
+
+// trouble says what stopped a request. "Unreachable" is kept for a backend that did not
+// answer: one that turned this address away, or cannot check a sign-in while the identity
+// provider is down, says so itself.
+export function trouble(e: unknown): string {
+  const message = e instanceof Error ? e.message : String(e);
+  const answered = e instanceof ApiError && (!!e.code || e.status < 502);
+  return answered ? message : `backend unreachable: ${message}`;
+}
+
+let turnedAway: ((why: ApiError) => void) | null = null;
+
+// onTurnedAway tells the login gate that the API refused this tab's credential, whichever
+// request met the refusal. The credential is already gone by then.
+export function onTurnedAway(tell: (why: ApiError) => void): () => void {
+  turnedAway = tell;
+  return () => {
+    if (turnedAway === tell) turnedAway = null;
+  };
+}
+
+// ask sends every request of the page: this tab's credential goes with it, and an answer
+// that turns the credential away ends the session. An expired token used to stay: the page
+// said "backend unreachable" and went on asking with it every few seconds, which the engine
+// counted as guessing until it locked the address out, for everybody behind it.
+async function ask(path: string, init: RequestInit = {}, name = "HTTP"): Promise<Response> {
+  const token = authToken();
+  const headers = { ...(init.headers as Record<string, string>) };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(path, { ...init, headers });
+  if (res.ok) return res;
+
+  // The sign-in's refusals and GraphQL's have one shape, the REST endpoints' another.
+  const body = (await res.json().catch(() => null)) as {
+    error?: string;
+    errors?: { message?: string; extensions?: { code?: string } }[];
+  } | null;
+  const first = body?.errors?.[0];
+  const no = new ApiError(first?.message ?? body?.error ?? `${name} ${res.status}`, res.status, first?.extensions?.code);
+  // A 401 in another shape is not the API's: it comes from something in front of it, whose
+  // session this token is not. A 403 with a code is about who is asking; without one, about
+  // what they asked for.
+  const credential = (res.status === 401 && !!first) || no.code === "insufficient_role" || no.code === "no_tenant";
+  // Only a credential this tab was given can be withdrawn here: a build-time token would
+  // come straight back. And only the one still in use: the answer to a request sent before
+  // a new sign-in is not about the new one.
+  if (credential && hasRuntimeToken() && authToken() === token) {
+    clearAuthToken();
+    turnedAway?.(no);
+  }
+  throw no;
+}
+
+// fetchMe returns null when this backend has no answer - one older than /auth/me, or a
+// refused credential - so the caller keeps its best guess instead of treating it as a
+// verdict. It throws when the answer may still come: a backend that is starting, one that
+// cannot check a sign-in while the identity provider is down, or an address that has asked
+// too much or is locked out for a while.
+export async function fetchMe(): Promise<Me | null> {
   try {
-    return (await res.json()) as Me;
-  } catch {
+    const res = await ask("/auth/me", { headers: { Accept: "application/json" } });
     // An unproxied path falls through to the SPA and answers index.html with a 200.
-    return null;
+    return (await res.json().catch(() => null)) as Me | null;
+  } catch (e) {
+    if (e instanceof ApiError && e.status < 500 && e.status !== 429) return null;
+    throw e;
   }
 }
 
@@ -722,7 +790,7 @@ export async function signOut(): Promise<void> {
   clearAuthToken();
   const oidc = cfg?.oidc;
   if (oidc?.logoutUrl && oidc.clientId) {
-    const u = new URL(oidc.logoutUrl);
+    const u = new URL(oidc.logoutUrl, window.location.origin);
     u.searchParams.set("client_id", oidc.clientId);
     u.searchParams.set("post_logout_redirect_uri", window.location.origin + window.location.pathname);
     window.location.href = u.toString();
@@ -732,18 +800,29 @@ export async function signOut(): Promise<void> {
 }
 
 async function gql<T>(query: string, variables?: Record<string, unknown>): Promise<T> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  const token = authToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(ENDPOINT, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(variables ? { query, variables } : { query }),
-  });
-  if (!res.ok) throw new Error(`GraphQL HTTP ${res.status}`);
+  const res = await ask(
+    ENDPOINT,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(variables ? { query, variables } : { query }),
+    },
+    "GraphQL HTTP",
+  );
   const body = await res.json();
-  if (body.errors?.length) throw new Error(body.errors[0].message);
+  if (body.errors?.length) throw new ApiError(body.errors[0].message, res.status);
   return body.data as T;
+}
+
+// orOlderEngine asks, and when the engine refuses one of names - a field or an argument it is
+// too old to know - asks the older way instead. GraphQL refuses the whole query over one
+// unknown name, and a dashboard is rolled out beside its engine, so for a while it can reach
+// one that is not upgraded yet.
+function orOlderEngine<T>(names: string[], ask: () => Promise<T>, older: () => Promise<T>): Promise<T> {
+  return ask().catch((e: unknown) => {
+    if (e instanceof Error && names.some((name) => e.message.includes(`"${name}"`))) return older();
+    throw e;
+  });
 }
 
 // humanDuration renders a seconds count as a compact, human "5m" / "3h" / "4.2d".
@@ -757,8 +836,19 @@ export function humanDuration(seconds: number): string {
   return `${d < 10 ? d.toFixed(1) : Math.round(d)}d`;
 }
 
-// Same-origin download URLs for the SIEM (NDJSON) and compliance (OSCAL) exports.
-export const exportUrl = (kind: "ndjson" | "oscal") => `/export/${kind}`;
+// The SIEM (NDJSON) and compliance (OSCAL) exports, saved as a file. Fetched rather than
+// linked: a link carries no credential, so on an instance with sign-in the download failed.
+const EXPORT_FILES = { ndjson: "perspectivegraph-enrichment.ndjson", oscal: "perspectivegraph-oscal.json" };
+
+export async function downloadExport(kind: keyof typeof EXPORT_FILES): Promise<void> {
+  const res = await ask(`/export/${kind}`);
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(await res.blob());
+  link.download = EXPORT_FILES[kind];
+  link.click();
+  // Not at once: some browsers read the address after the click returns.
+  setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+}
 
 // What-if: simulate cutting one or more edges and get the residual quantified
 // risk + surviving paths. Uses GraphQL variables so node names with quotes are safe.
@@ -779,13 +869,16 @@ export const fetchDashboard = (app?: string) => gql<Dashboard>(dashboardQuery(ap
 
 export const fetchLabRuns = () =>
   gql<{ labRuns: LabRun[] | null }>(
-    `{ labRuns { lab title command region engine ranAt cost agreed disagreed unsettled
-         checks { case question referee aws engine verdict note } } }`,
+    `{ labRuns { lab title authority command region engine ranAt cost agreed disagreed unsettled
+         checks { case question referee aws answer engine verdict note } } }`,
   ).then((d) => d.labRuns ?? []);
 
 export interface Status {
   version: string;
   passes: number;
+  // Moves when the served pass changes, and is the same on every replica serving it.
+  // Empty before the first pass; absent from an engine older than the field.
+  fingerprint?: string | null;
   paths: number;
   analyzedAt: string;
   // Staleness pruning (zero / null when GRAPH_TTL pruning is off).
@@ -797,10 +890,97 @@ export interface Status {
 // A cheap fingerprint of the analysis state. The dashboard polls this and only
 // refetches the (heavy) full dashboard when it changes - instead of re-pulling
 // the whole graph every few seconds.
+//
+// An engine older than the fingerprint is asked without it, and the poll compares
+// version:passes for that answer.
+const STATUS_FIELDS = "version passes paths analyzedAt prunedNodes prunedEdges lastPrunedAt";
 export const fetchStatus = () =>
-  gql<{ status: Status }>(
-    `query Status { status { version passes paths analyzedAt prunedNodes prunedEdges lastPrunedAt } }`,
+  orOlderEngine(
+    ["fingerprint"],
+    () => gql<{ status: Status }>(`query Status { status { fingerprint ${STATUS_FIELDS} } }`),
+    () => gql<{ status: Status }>(`query Status { status { ${STATUS_FIELDS} } }`),
   ).then((d) => d.status);
+
+// statusFingerprint is what the poll compares. The engine's fingerprint is the graph
+// version the served pass read, the same on every replica; "version:passes" counts one
+// replica's writes and passes, so behind a load balancer it moved on almost every poll.
+// It stays the fallback for the first pass and an engine without the field.
+export const statusFingerprint = (s: Status) => s.fingerprint || `${s.version}:${s.passes}`;
+
+// A route as the "other routes" list draws it: where it starts, how long it is, how likely,
+// and whether someone took it off the board.
+export interface RouteSketch {
+  id: string;
+  score: number;
+  suppressed?: boolean | null;
+  nodes: { id: string; name: string; label: string }[];
+  steps: { edgeType: string }[];
+}
+
+// The engine's most probable routes to one sensitive asset (Yen's algorithm), best first.
+// Ranked by probability, not by priority, and suppressed routes included: it answers "how
+// else can an attacker get there", which a list of open findings does not. A heavy query
+// on the server, so the dashboard asks only when someone asks for it.
+export const fetchOtherRoutes = (target: string, k = 6) =>
+  gql<{ kShortestPaths: RouteSketch[] | null }>(
+    `query OtherRoutes($target: String!, $k: Int) {
+       kShortestPaths(target: $target, k: $k) { id score suppressed nodes { id name label } steps { edgeType } }
+     }`,
+    { target, k },
+  ).then((d) => d.kShortestPaths ?? []);
+
+// How one route stands with one commit, under the rule the engine's own commit status
+// applies (CommitVerdict.attribution).
+export interface CommitRoute {
+  pathId: string;
+  // Whether it counts against the commit: the routes that turn its status red.
+  counts: boolean;
+  // introduced | worsened | later | recorded | preexisting
+  change: string;
+  // The score before the commit made the route likelier; 0 when it did not.
+  previousScore: number;
+}
+
+// What the merge gate says about one commit: the page a red check links to.
+export interface CommitVerdict {
+  slug: string;
+  sha: string;
+  // False: no analysis pass has read anything from this commit yet, and the gate answers
+  // unknown.
+  analysed: boolean;
+  analysedAt: string | null;
+  // "diff" counts the routes the commit opened or made likelier; "commit", every route
+  // through it (PR_ATTRIBUTION).
+  attribution: string;
+  // Every route through an asset stamped with the commit, and how each stands with it.
+  paths: AttackPath[];
+  routes: CommitRoute[];
+}
+
+// Variables, not interpolation: the repository and the commit arrive in a link anyone can
+// send.
+export const fetchVerdict = (slug: string, sha: string) =>
+  gql<{ prVerdict: CommitVerdict | null }>(
+    `query Verdict($slug: String!, $sha: String!) {
+       prVerdict(slug: $slug, sha: $sha) {
+         slug sha analysed analysedAt attribution
+         routes { pathId counts change previousScore }
+         paths { ${PATH_FIELDS} }
+       }
+     }`,
+    { slug, sha },
+  ).then((d) => d.prVerdict);
+
+export interface Engine {
+  // The release tag of a published build (v1.40.0); otherwise a module version, a
+  // commit, or "dev".
+  version: string;
+}
+
+// Which release the engine runs, for the foot of the page. Asked on its own: an engine
+// older than the field answers with an error, and that must not take the dashboard's
+// own queries down with it.
+export const fetchEngine = () => gql<{ engine: Engine }>(`query Engine { engine { version } }`).then((d) => d.engine);
 
 // The temporal view (trend + MTTR + aging). Polled on its own light cadence so
 // the exposure trend stays live even when the graph (and the heavy dashboard)
@@ -837,20 +1017,7 @@ export interface SuppressionInput {
 }
 
 async function rest<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = { "Content-Type": "application/json", ...(init?.headers as Record<string, string>) };
-  const token = authToken();
-  if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(path, { ...init, headers });
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const body = await res.json();
-      if (body?.error) msg = body.error;
-    } catch {
-      /* non-JSON error body */
-    }
-    throw new Error(msg);
-  }
+  const res = await ask(path, { ...init, headers: { "Content-Type": "application/json", ...(init?.headers as Record<string, string>) } });
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }

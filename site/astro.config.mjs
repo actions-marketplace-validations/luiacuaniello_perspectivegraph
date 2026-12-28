@@ -18,7 +18,13 @@ export default defineConfig({
       title: "PerspectiveGraph",
       description:
         "Open-source attack-path analysis: from internet exposure, through privilege that is too broad, to a sensitive asset - caught in the pull request that opens it.",
-      logo: { src: "./src/assets/logo.svg" },
+      // The wordmark stands in for the title text (which stays for screen readers); its v is the
+      // logo, so no separate mark sits beside it. One drawing per theme, as in the README.
+      logo: {
+        light: "./src/assets/wordmark-light.svg",
+        dark: "./src/assets/wordmark-dark.svg",
+        replacesTitle: true,
+      },
       // The dashboard's own icon, on its dark tile, so a docs tab and a dashboard tab look alike.
       favicon: "/favicon.svg",
       social: [{ icon: "github", label: "GitHub", href: "https://github.com/luiacuaniello/perspectivegraph" }],
@@ -88,7 +94,7 @@ export default defineConfig({
         },
         {
           label: "Project",
-          items: ["roadmap", "support", "releases", "contributing", "adopters", "governance"],
+          items: ["roadmap", "adr/0001-graph-storage", "support", "releases", "contributing", "adopters", "governance"],
         },
       ],
     }),

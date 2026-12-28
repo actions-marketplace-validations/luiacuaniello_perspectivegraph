@@ -43,7 +43,7 @@ CONNECTORS_ENABLED=aws AWS_CONNECTOR_MODE=sdk AWS_REGION=us-east-1 \
 # elasticloadbalancing:DescribeTargetGroups, elasticloadbalancing:DescribeTargetHealth,
 # apigateway:GET (REST, HTTP and WebSocket APIs, their stages, routes and integrations)
 # (all covered by the AWS-managed SecurityAudit policy)
-# plus, for EKS Pod Identity, which SecurityAudit does not cover:
+# plus, for EKS Pod Identity, which SecurityAudit covers only since November 2026:
 # eks:ListPodIdentityAssociations, eks:DescribePodIdentityAssociation
 # - deploy/aws has this role ready to deploy; see "The read-only role" below.
 
@@ -63,8 +63,23 @@ qualification is not cosmetic: `i-…` and `sg-…` are unique only *within* an 
 without it two accounts that happen to share an identifier collapse into one asset, and
 the engine reports paths through a machine that exists in neither. An account whose role
 has expired costs that account's assets for the pass and nothing more - the others are
-still collected, and `GET /connectors` reports the error. No AWS Organization is needed:
-a role in each account trusting the one the engine runs as is enough.
+still collected, and `GET /connectors` reports the error, under that account's role. No AWS
+Organization is needed, only a role in each account that the engine's own role or user may assume.
+
+Only the accounts of the roles you name are read. To read the engine's own account beside them, name
+a role there that may read it. That can be the role the engine runs with, as on EKS, ECS or EC2, if
+it has the read-only policy; it does not have to trust itself. In an EKS pod with IRSA, name the
+roles in `AWS_CONNECTOR_ROLE_ARN`, which says the same as `AWS_ROLE_ARN` and wins over it: there EKS
+sets `AWS_ROLE_ARN` to the pod's own role. The chart does that for you, from
+`connectors.aws.roleArn`.
+
+**STS.** The connector asks AWS STS (`sts.<region>.amazonaws.com`) which account it reads, and
+with a role to assume (`AWS_ROLE_ARN`, IRSA, a profile's `role_arn`) it signs in there too:
+without STS it then reads nothing. With an access key, an SSO profile, an EC2 instance's role or
+EKS Pod Identity it still reads the account, but files its instances, VPCs and APIs without the
+id until STS has answered once: the run counts as an error, nothing of that account is
+retracted, and the next run asks again. What such a run put in the graph stays there, even once
+it is deleted or repaired in AWS, until `GRAPH_TTL` (off by default) prunes it.
 
 **EKS.** The connector also reads each EKS cluster's **Pod Identity** associations (which
 IAM role a service account's pods get) and **access entries** (which IAM principals get into
@@ -80,14 +95,14 @@ cluster's dump, send the dump with `?cluster=<the EKS cluster name>`.
 with, as CloudFormation ([`readonly-role.cfn.yaml`](../../deploy/aws/readonly-role.cfn.yaml))
 and as a Terraform module ([`deploy/aws/terraform`](../../deploy/aws/terraform/main.tf)) -
 the same role either way: the AWS-managed `SecurityAudit` policy, the two Pod Identity reads
-it lacks, and nothing that writes. Deploy it in every account to be read. The one choice is
-who may assume it:
+that policy has only since November 2026, and nothing that writes. Deploy it in every account to
+be read. The one choice is who may assume it:
 
 | The backend runs | Set | Then |
 |---|---|---|
 | On EKS, in the same account | `TrustEksPodIdentity=true` (Terraform: `trust_eks_pod_identity`) | Associate the role with the chart's service account, `<release>-perspectivegraph-backend`. No `AWS_ROLE_ARN`. |
 | Anywhere else: a VM, another account, a CI job | `TrustedPrincipalArn`, the role or user it runs as (`trusted_principal_arns`) | `AWS_ROLE_ARN` is the role's ARN. |
-| Across several accounts | In each account, `TrustedPrincipalArn` is the backend's own role; on that role, `AssumableRoleArns` lists them (`assumable_role_arns`) | `AWS_ROLE_ARN` lists them all, comma-separated. |
+| Across several accounts | In each other account, `TrustedPrincipalArn` is the backend's own role; on that role, `AssumableRoleArns` lists them (`assumable_role_arns`) | `AWS_ROLE_ARN` lists them all, comma-separated, and the backend's own role, if it may read, to read its account too. |
 
 ```bash
 aws cloudformation deploy --stack-name perspectivegraph-readonly \
@@ -100,7 +115,15 @@ aws eks create-pod-identity-association --cluster-name <cluster> --namespace <na
 There is no external ID: it guards a third party that assumes roles for many customers, and
 the engine is your own. IRSA works as well - annotate the service account
 (`serviceAccount.annotations` in the chart) and let the role trust the cluster's OIDC
-provider instead.
+provider instead. There is nothing else to set.
+
+A role of the backend that does not come from these templates - with IRSA, on an EC2 instance, in an
+ECS task - needs a policy of yours that allows `sts:AssumeRole` on the roles of the other accounts.
+A backend on EKS Pod Identity that reads other accounts needs one more permission: EKS tags its
+session, and AWS passes the tags on to every role it assumes. So those roles have to trust it
+with `sts:TagSession` beside `sts:AssumeRole`, and its own role has to allow both. The two
+templates do, from 1.44.2. With roles of your own, add it, or make the association with
+`--disable-session-tags`.
 
 Checked on a real account, at no cost (IAM only): a hub role and a target role from the
 template, with the connector reading the account as the hub through the target; the target
@@ -111,10 +134,17 @@ Terraform module producing the same role.
 
 **Lambda and ECS.** The connector reads each Lambda function's URL, resource policy, role and
 tags, so a function anyone can invoke is an entry point leading into its execution role, and
-the network pull reads ECS services in awsvpc mode - their security groups, subnets, public
-address and task role - so a service is exposed and reaches its role the way an instance does.
-A Region without Lambda or ECS costs nothing; an ECS read that fails is logged and the rest of
-the network pull goes on.
+the network pull reads ECS services in awsvpc mode - their security groups, or their VPC's
+default one where they name none, subnets, public address and task role - so a service is
+exposed and reaches its role the way an instance does. One in bridge or host mode has no
+address of its own, and is read where it registers with a load balancer or Cloud Map, which
+lead to it. A Region without Lambda or ECS costs nothing. Where one read is refused - the ECS
+services, the load balancers, the instance profiles, a function's tags, an EKS cluster's
+access entries - the rest of the pull goes on and the run counts as an error: `GET
+/connectors` says what was not read, and nothing that feed no longer lists is retracted until
+it is read in full. What that feed did list in such a run, an asset or a link such as an
+instance's role, stays in the graph even once it is gone from AWS, until `GRAPH_TTL` (off by
+default) prunes it.
 
 **Load balancers.** In most AWS estates the internet arrives at a load balancer and the
 workloads sit behind it in private subnets, which the network rules rightly call unexposed -
@@ -130,8 +160,10 @@ Custodian keys a load balancer, so both feeds describe the same node.
 **API Gateway.** The connector reads every REST, HTTP and WebSocket API with its stages and,
 for each route, whether it asks for credentials and what it integrates with. A deployed,
 non-private API with a route that asks for nothing is an entry point, and that route leads to
-its Lambda function or, through a VPC link, its load balancer - so a function with no URL of
-its own, published through an API, is reached the way an attacker reaches it.
+its Lambda function - the one each stage names, where a stage variable names it - or, through
+a VPC link, its load balancer or, for an HTTP API, the ECS services registered with its Cloud
+Map service - so a function with no URL of its own, published through an API, is reached the way
+an attacker reaches it. Of the stage variables, only those an integration names are read.
 
 Connectors are **leader-only** (replicas don't multiply API calls), interval-driven
 (`CONNECTOR_INTERVAL`), and observable via `GET /connectors` plus
@@ -191,6 +223,7 @@ hands it to the same collector, so what it finds is what the dump finds.
 
 ```bash
 helm install perspective oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
+  --set secrets.generate=true \
   --set 'connectors.enabled={kubernetes}' \
   --set connectors.kubernetes.clusterName=prod-eu     # on EKS: the EKS cluster's name
 ```
@@ -231,9 +264,11 @@ the exposure/reachability topology no scanner produces:
   e.g. *internet → ingress → pod → cluster-admin* - a privilege-escalation path
   found from cluster config alone. RBAC is modeled in depth: beyond
   wildcard/`admin`-named roles, a role that grants an **escalation primitive**
-  (`create pods`, `read secrets`, `bind`/`escalate` roles, `impersonate`,
-  mint SA tokens) draws a `CAN_ESCALATE_TO` edge to a synthetic **cluster-admin**
-  - BloodHound-for-Kubernetes, not just a name check.
+  (create or change pods and workload controllers, `exec` into pods, read secrets,
+  `escalate` roles, `impersonate`, mint SA tokens, or `bind` beside a binding its holder
+  can create, at a scope where both hold) draws a `CAN_ESCALATE_TO` edge to a synthetic
+  **cluster-admin** - BloodHound-for-Kubernetes, not just a name check. Checked against
+  KubeHound's test cluster on every change (`make kubehound-lab`).
 - **SSO / identity federation** (Okta, Entra, …) → the modern front door:
   `IdentityProvider(internet) → AUTHENTICATES → User → ASSUMES → IAM_Role`. The
   federated role is ARN-keyed, so it converges with the IAM graph - a **no-MFA**

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { Logo } from "./icons";
+import { Wordmark } from "./Wordmark";
 
 // The dashboard has three destinations, not seven (four with the AI assistant). The old nav
 // mirrored the engine's modules (overview / paths / plan / graph / violations / search),
@@ -14,7 +15,10 @@ import { Logo } from "./icons";
 // They are tabs, not a sidebar. A 224px column held three entries and cost the attack-path
 // list the width it needed to show a route's name, and on a phone it hid all three behind a
 // hamburger. Desktop gets a top bar; a phone gets a tab bar at the bottom, where a thumb is.
-export type View = "today" | "paths" | "accuracy" | "assistant";
+//
+// verdict is a page, not a tab: one commit's merge-gate answer, opened from the pull
+// request's check, so it is reached by its link (#verdict/<owner>/<repo>/<sha>).
+export type View = "today" | "paths" | "accuracy" | "assistant" | "verdict";
 
 type IconProps = { className?: string };
 
@@ -141,10 +145,10 @@ export function TopBar({
           className="flex shrink-0 items-center gap-2.5"
           aria-label="PerspectiveGraph - go to Today"
         >
-          <Logo className="h-7 w-7" />
-          <span className="hidden text-[15px] font-semibold tracking-tight text-slate-900 lg:inline">
-            PerspectiveGraph
-          </span>
+          {/* The mark where the bar is tight, the whole wordmark where it has room: the
+              wordmark already carries the mark in its v, so the two never sit side by side. */}
+          <Logo className="h-7 w-7 text-slate-900 lg:hidden" />
+          <Wordmark className="hidden h-[18px] w-[155px] text-slate-900 lg:block" />
         </button>
 
         <nav aria-label="Sections" className="hidden h-14 items-stretch gap-1 md:flex">

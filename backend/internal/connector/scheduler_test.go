@@ -3,10 +3,14 @@ package connector
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
@@ -65,14 +69,14 @@ func TestSchedulerCollectsAndStampsTenant(t *testing.T) {
 // TestErrorIsolation: one connector failing must not stop the others.
 func TestErrorIsolation(t *testing.T) {
 	pub := &capturePub{}
-	bad := &fakeConn{src: "aws", err: errors.New("boom")}
+	bad := &fakeConn{src: "aws", events: []ontology.Event{ev("a")}, err: errors.New("boom")} // read in part
 	good := &fakeConn{src: "github", events: []ontology.Event{ev("g")}}
 	s := NewScheduler(pub, 0, bad, good)
 
 	s.collectAll(context.Background())
 
-	if len(pub.published) != 1 || pub.published[0].Nodes[0].ID != "g" {
-		t.Fatalf("the healthy connector should still publish; got %d events", len(pub.published))
+	if len(pub.published) != 2 || pub.published[0].Nodes[0].ID != "a" || pub.published[1].Nodes[0].ID != "g" {
+		t.Fatalf("got %d events, want what the failing connector read and the healthy one's", len(pub.published))
 	}
 	if st := statusOf(s, "aws"); st.LastOK || st.LastError == "" {
 		t.Errorf("failed connector status should record the error: %+v", st)
@@ -173,5 +177,18 @@ func TestACollectionIsOneBatchAndItsSnapshotsAreTakenNow(t *testing.T) {
 	NewScheduler(plain, 0, &fakeConn{src: "aws", events: []ontology.Event{snap}}).collectAll(context.Background())
 	if plain.published[0].Snapshot != nil {
 		t.Error("an untracked publish kept a snapshot declaration nothing can apply")
+	}
+}
+
+// An alert on failing runs reads how much their counter grew. A series that appears at 1 has not
+// grown, so the first failure of a connector would go unseen.
+func TestAConnectorsRunsAreCountedFromZero(t *testing.T) {
+	NewScheduler(&capturePub{}, 0, &fakeConn{src: "not run yet"})
+	rec := httptest.NewRecorder()
+	metrics.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, result := range []string{"ok", "error"} {
+		if want := `perspectivegraph_connector_runs_total{result="` + result + `",source="not run yet"} 0`; !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("/metrics does not have %s", want)
+		}
 	}
 }

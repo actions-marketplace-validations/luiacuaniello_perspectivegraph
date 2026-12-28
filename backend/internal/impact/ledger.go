@@ -1,6 +1,7 @@
 package impact
 
 import (
+	"crypto/sha256"
 	"sync"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/analyzer"
@@ -33,12 +34,19 @@ const Later Change = "later"
 // rescanned image is that second request's doing, not the rescan's. If none did, it
 // counts against the commits already on it (Later): conservative, never silent.
 //
-// A commit that was already in the graph when the ledger started watching - the engine
-// restarted, the tenant is new to it - has no "before", and every route through it
-// counts, as the gate counts a commit the engine already holds (Recorded).
+// A commit that was already in the graph when the ledger started watching - the tenant is
+// new to it, or the engine restarted with nowhere to keep the ledger - has no "before",
+// and every route through it counts, as the gate counts a commit the engine already holds
+// (Recorded). With a store (WithStore) the replica holding a tenant saves its ledger after
+// each pass, and every other replica - one that starts, one that serves the passes it
+// publishes, one that takes the tenant over - loads it from there, so a restart, a deploy
+// or a tenant changing hands keeps every "before".
 type Ledger struct {
 	mu      sync.Mutex
 	tenants map[string]*ledgerTenant
+
+	store LedgerStore
+	saved map[string][sha256.Size]byte // tenant -> digest of the state last saved or loaded
 }
 
 type ledgerTenant struct {
@@ -63,12 +71,13 @@ type attribution struct {
 }
 
 // NewLedger returns a ledger that has seen nothing yet.
-func NewLedger() *Ledger { return &Ledger{tenants: map[string]*ledgerTenant{}} }
+func NewLedger() *Ledger {
+	return &Ledger{tenants: map[string]*ledgerTenant{}, saved: map[string][sha256.Size]byte{}}
+}
 
 // ObservePass records one analysis pass of a tenant's graph: which commits it carries
-// and which critical paths it has. The analyzer calls it on every pass it computes, on
-// every replica, before any feedback is posted - a change of leader must not start the
-// ledger from nothing.
+// and which critical paths it has. The analyzer calls it on every pass it computes,
+// before any feedback is posted.
 func (l *Ledger) ObservePass(tenant string, snap graph.Snapshot, paths []analyzer.AttackPath) {
 	present := map[commitRef]bool{}
 	for _, n := range snap.Nodes {

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -38,12 +39,15 @@ func TestRequireRoleLockout(t *testing.T) {
 		return rec.Code
 	}
 
-	// Two bad attempts from one IP (different source ports) → 401, and the 2nd
-	// trips the threshold.
-	if c := call("wrong", "10.0.0.9:1111"); c != http.StatusUnauthorized {
-		t.Fatalf("1st bad attempt = %d, want 401", c)
+	// Two different guesses from one IP (different source ports) → 401, and the 2nd
+	// trips the threshold. The first may come back as often as it likes: a revoked token
+	// in a script or an open tab is one wrong credential, not a search for the right one.
+	for range 5 {
+		if c := call("wrong", "10.0.0.9:1111"); c != http.StatusUnauthorized {
+			t.Fatalf("the same bad credential again = %d, want 401", c)
+		}
 	}
-	if c := call("wrong", "10.0.0.9:2222"); c != http.StatusUnauthorized {
+	if c := call("wrong-too", "10.0.0.9:2222"); c != http.StatusUnauthorized {
 		t.Fatalf("2nd bad attempt = %d, want 401", c)
 	}
 	// Now that IP is locked - even a VALID token is refused with 429.
@@ -85,8 +89,8 @@ func TestLockoutIgnoresAnonymousAndInsufficientRole(t *testing.T) {
 	}
 	// Valid token but insufficient role (viewer < admin) flood - also must not count.
 	for i := 0; i < 5; i++ {
-		if c := call("viewer-tok", "10.1.0.1:2000"); c != http.StatusUnauthorized {
-			t.Fatalf("insufficient-role #%d = %d, want 401 (never counted/locked)", i, c)
+		if c := call("viewer-tok", "10.1.0.1:2000"); c != http.StatusForbidden {
+			t.Fatalf("insufficient-role #%d = %d, want 403 (never counted/locked)", i, c)
 		}
 	}
 	// The IP is NOT locked: a sufficient credential still gets through.
@@ -143,6 +147,37 @@ func TestHMACPerTenant(t *testing.T) {
 	}
 }
 
+// auditCalls is an audit.Recorder that keeps what it is given.
+type auditCalls []auditCall
+
+type auditCall struct {
+	action, tenant string
+	fields         map[string]any
+}
+
+func (a *auditCalls) Record(_ context.Context, action, _, _, tenant string, fields map[string]any) {
+	*a = append(*a, auditCall{action: action, tenant: tenant, fields: fields})
+}
+
+// A tenant no one configured is the caller's word, not a tenant: its denial goes to the
+// system's audit chain, with the name it claimed among its fields. Recorded as the
+// record's tenant, every name anyone made up - signed or not - would open an audit chain of
+// its own.
+func TestAnUnknownTenantIsDeniedInTheSystemChain(t *testing.T) {
+	v := NewHMACVerifier(map[string]string{"acme": "acme-secret"}, 1<<20, nil)
+	var calls auditCalls
+	h := v.Require(&calls, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) }))
+	req := httptest.NewRequest(http.MethodPost, "/ingest/trivy", strings.NewReader(`{}`))
+	req.Header.Set(TenantHeader, "Ghost-Corp")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if len(calls) != 1 {
+		t.Fatalf("recorded %d calls, want the one denial", len(calls))
+	}
+	if c := calls[0]; c.action != "auth.deny" || c.tenant != "" || c.fields["tenant"] != "ghost_corp" {
+		t.Fatalf("recorded %+v, want auth.deny in the system chain naming the tenant claimed", c)
+	}
+}
+
 func authToken(ts *TokenStore, tok string) (Principal, bool) {
 	r := httptest.NewRequest(http.MethodGet, "/", nil)
 	r.Header.Set("Authorization", "Bearer "+tok)
@@ -176,13 +211,13 @@ func TestTokenStoreRoleAndTenant(t *testing.T) {
 	if rec.Code != http.StatusOK || rec.Header().Get("X-Tenant-Seen") != "globex" {
 		t.Errorf("admin: code=%d tenant=%q, want 200/globex", rec.Code, rec.Header().Get("X-Tenant-Seen"))
 	}
-	// viewer token, admin required → 401
+	// viewer token, admin required → 403: the credential is good, the role is not
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/graphql", nil)
 	req.Header.Set("Authorization", "Bearer read")
 	RequireRole(ts, RoleAdmin, audit.Nop{}, nil, nil, next).ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Errorf("viewer/admin: got %d, want 401", rec.Code)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("viewer/admin: got %d, want 403", rec.Code)
 	}
 }
 
@@ -390,7 +425,7 @@ func TestRotatingForwardedForDoesNotEvadeTheLockout(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		req.RemoteAddr = "203.0.113.9:5555"
 		req.Header.Set("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i)) // a new "client" each time
-		req.Header.Set("Authorization", "Bearer wrong-guess")
+		req.Header.Set("Authorization", fmt.Sprintf("Bearer wrong-guess-%d", i))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code == http.StatusTooManyRequests {
@@ -416,7 +451,7 @@ func TestForwardedForCannotLockOutSomeoneElse(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		req.RemoteAddr = "203.0.113.9:5555"
 		req.Header.Set("X-Forwarded-For", "198.51.100.50") // the victim
-		req.Header.Set("Authorization", "Bearer wrong-guess")
+		req.Header.Set("Authorization", fmt.Sprintf("Bearer wrong-guess-%d", i))
 		h.ServeHTTP(httptest.NewRecorder(), req)
 	}
 

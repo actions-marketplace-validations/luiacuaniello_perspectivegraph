@@ -33,7 +33,7 @@ For your own account, today, with nothing deployed: Docker, a clone of the repos
 release, and an AWS profile.
 
 ```bash
-git clone --branch v1.39.2 https://github.com/luiacuaniello/perspectivegraph.git # x-release-please-version
+git clone --branch v1.44.1 https://github.com/luiacuaniello/perspectivegraph.git # x-release-please-version
 cd perspectivegraph
 AWS_PROFILE=<profile> AWS_REGION=eu-west-1 make up-aws
 ```
@@ -66,8 +66,8 @@ holds your account's attack paths, so keep it there, and erase it when you are d
 ## On one machine
 
 `make prod-init DOMAIN=<name>` on a VM with Docker sets up the rest: TLS that renews itself,
-every credential generated into files, the backend refusing to start without them, NATS with
-a password, a daily backup and a restore tested in CI on every change. [Production on one
+every credential generated into files, the backend refusing to start without them, an event
+bus with no port, a daily backup and a restore tested in CI on every change. [Production on one
 machine](single-vm.md) is the whole procedure. Then connect the estate:
 
 **AWS, from an EC2 instance.** The backend reads the account with the instance's own role: add
@@ -138,13 +138,14 @@ aws eks create-pod-identity-association --cluster-name prod-eu \
 ```
 
 IRSA works too: let the role trust the cluster's OIDC provider instead, and put its ARN in
-`serviceAccount.annotations`.
+`serviceAccount.annotations`. Either way, leave `connectors.aws.roleArn` empty until you read
+[more than this account](#more-clusters-and-more-accounts).
 
 **3. The chart**, from the production profile it ships with:
 
 ```bash
 helm pull oci://ghcr.io/luiacuaniello/charts/perspectivegraph --untar \
-  --version 1.39.2 # x-release-please-version
+  --version 1.44.1 # x-release-please-version
 helm install perspective oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
   --namespace perspectivegraph --create-namespace \
   -f perspectivegraph/values-production.yaml \
@@ -159,7 +160,7 @@ helm install perspective oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
   --set ingress.tls.enabled=true \
   --set-string 'ingress.annotations.cert-manager\.io/cluster-issuer=letsencrypt-prod' \
   --set backend.trustedProxyCidrs=10.0.0.0/16 \
-  --version 1.39.2 # x-release-please-version
+  --version 1.44.1 # x-release-please-version
 ```
 
 What each line does:
@@ -180,9 +181,9 @@ What each line does:
   which the chart's schema refuses.
 - `connectors.aws` reads the account with the role from step 2, with no keys anywhere.
 - The ingress publishes the dashboard, the API and `/ingest` - the chart refuses to publish
-  them without credentials. `backend.trustedProxyCidrs` is where the ingress controller
-  connects from (on EKS, pod addresses come from the VPC), so rate limits and lockouts count
-  each client rather than the controller.
+  them without credentials. `backend.trustedProxyCidrs` is where the ingress controller and
+  the dashboard connect from (on EKS, pod addresses come from the VPC), so rate limits and
+  lockouts count each client rather than the proxies.
 
 **4. Check it reads**:
 
@@ -199,7 +200,7 @@ the AWS connector, not as an empty board.
 
 GKE, AKS, a cluster of your own: the same chart. The Kubernetes connector reads any cluster,
 and CloudNativePG runs on any of them - leave out the AWS lines, and keep the operator for the
-database: Apache AGE is a managed offering on Azure alone
+database, or point the chart at a managed PostgreSQL, where the graph goes into plain tables
 ([the database matrix](../OPERATIONS.md#3-the-database-postgresql--apache-age)). Of the clouds
 themselves, only AWS is read live today: the Azure connector reads exported files, and there is
 no GCP connector.
@@ -211,9 +212,10 @@ its dump, from a job that can read it - the same `kubectl get … | perspectiveg
 as above, with `-url https://perspectivegraph.example.com`, its own `-cluster` name and the
 ingest secret from the chart's Secret.
 
-**Accounts.** One role in each account, all trusting the backend's own role; on that role,
-`AssumableRoleArns` lists them ([the role's table](integrations.md#the-read-only-role)). Then
-name them all, comma-separated - escaped, because `--set` splits on commas:
+**Accounts.** One role in each other account, all trusting the backend's own role; on that
+role, `AssumableRoleArns` lists them ([the role's table](integrations.md#the-read-only-role)).
+Then name them all, the backend's own role first, because only the accounts of the roles you
+name are read. They are comma-separated - escaped, because `--set` splits on commas:
 
 ```bash
 --set 'connectors.aws.roleArn=arn:aws:iam::111111111111:role/PerspectiveGraphReadOnly\,arn:aws:iam::222222222222:role/PerspectiveGraphReadOnly'

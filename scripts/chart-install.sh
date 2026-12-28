@@ -12,6 +12,13 @@
 #
 # A render is not an install. This installs.
 #
+# It installs what a default install is: the production profile, with the credentials the
+# chart generates - a default install has to say where they come from, and
+# secrets.generate is the shortest answer - and the NetworkPolicies on. Then it checks
+# that the API and ingest refuse a caller without credentials and accept the generated
+# ones, and that the bus admits no pod but the backend, and the backend only with its
+# password.
+#
 #   NODE_IMAGE=kindest/node:v1.33.12  bash scripts/chart-install.sh
 #   DATABASE=cloudnativepg            the database run by the CloudNativePG operator
 #   CONNECTOR=kubernetes              the backend reads the cluster it runs in
@@ -56,10 +63,10 @@ esac
 PG_IMAGE=perspectivegraph-postgres
 PG_CONTEXT=deploy/postgres
 
-die() { echo "chart-install: $*" >&2; exit 1; }
+die() { printf 'chart-install: %b\n' "$*" >&2; exit 1; }
 ok()  { echo "chart-install: $*"; }
 
-for tool in kind kubectl helm docker; do
+for tool in kind kubectl helm docker curl openssl; do
   command -v "$tool" >/dev/null 2>&1 || die "$tool is required"
 done
 
@@ -214,9 +221,10 @@ YAML
              --set connectors.interval=20s --set backend.analyzerInterval=10s)
 fi
 
-ok "helm install with default values (database: $DATABASE${CONNECTOR:+, connector: $CONNECTOR})"
+ok "helm install with default values and generated credentials (database: $DATABASE${CONNECTOR:+, connector: $CONNECTOR})"
 if ! helm install "$RELEASE" "$CHART" \
       --kube-context "kind-$CLUSTER" \
+      --set secrets.generate=true \
       "${DB_ARGS[@]}" \
       "${CONN_ARGS[@]}" \
       --set backend.image.repository=perspectivegraph-backend \
@@ -252,6 +260,51 @@ not_ready=$(kc get pods \
   | grep -v -E ' (Running|Succeeded)$' || true)
 [ -z "$not_ready" ] || die "pods not Running:\n$not_ready"
 
+# The production profile is the default, so the release runs on the credentials the chart
+# generated. Read them back the way NOTES tells an operator to.
+secret="${RELEASE}-perspectivegraph-secrets"
+field() { kc get secret "$secret" -o "jsonpath={.data.$1}" | base64 --decode; }
+API_TOKEN=$(field API_TOKENS | cut -d: -f1)
+INGEST_SECRET=$(field INGEST_HMAC_SECRET)
+{ [ -n "$API_TOKEN" ] && [ -n "$INGEST_SECRET" ]; } || die "the chart generated no API token or no ingest secret"
+
+# The v2 signature internal/auth.SignV2 verifies, as the header carries it ("v2=<hex>"):
+# HMAC-SHA256, under the ingest secret, of the timestamp, the method, the path, the
+# canonical query and the body's SHA-256.
+sign_v2() { # sign_v2 <unix seconds> <path> <canonical query> <body>
+  local sum
+  sum=$(printf '%s' "$4" | shasum -a 256 | cut -d' ' -f1)
+  printf 'v2\n%s\nPOST\n%s\n%s\n%s' "$1" "$2" "$3" "$sum" \
+    | openssl dgst -sha256 -hmac "$INGEST_SECRET" | sed 's/^.* /v2=/'
+}
+
+# Both halves of what the production profile refuses to start without, from the outside:
+# a caller with nothing is turned away, and one with the generated credentials is let in.
+ok "checking that the API and ingest refuse a caller without credentials"
+kc port-forward "svc/${RELEASE}-perspectivegraph-backend" 18090:8080 18091:8081 >/dev/null 2>&1 &
+authpf=$!
+trap 'kill $authpf 2>/dev/null || true; wait $authpf 2>/dev/null || true; cleanup' EXIT
+for _ in $(seq 1 30); do curl -s -o /dev/null http://localhost:18090/healthz && break; sleep 1; done
+status() { curl -s -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' "$@"; }
+query='{"query":"{ __typename }"}'
+got=$(status http://localhost:18090/graphql -d "$query")
+[ "$got" = 401 ] || die "the API answered a caller with no token (HTTP $got, want 401)"
+got=$(status http://localhost:18090/graphql -H "Authorization: Bearer $API_TOKEN" -d "$query")
+[ "$got" = 200 ] || die "the API refused the token the chart generated (HTTP $got)"
+report='{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"auth-probe","namespace":"probe"}}]}'
+url='http://localhost:18091/ingest/k8s?cluster=authprobe'
+got=$(status "$url" --data-binary "$report")
+[ "$got" = 401 ] || die "ingest accepted an unsigned report (HTTP $got, want 401)"
+ts=$(date +%s)
+got=$(status "$url" --data-binary "$report" -H "X-PerspectiveGraph-Timestamp: $ts" \
+  -H "X-PerspectiveGraph-Signature-V2: $(sign_v2 "$ts" /ingest/k8s cluster=authprobe "$report")")
+[ "$got" = 202 ] || die "ingest refused a report signed with the generated secret (HTTP $got, want 202)"
+# Reaped here, or bash reports the killed job ("Terminated: 15") in the middle of the log.
+kill "$authpf" 2>/dev/null || true
+wait "$authpf" 2>/dev/null || true
+trap cleanup EXIT
+ok "they do, and they accept the credentials the chart generated"
+
 # The database is the reason this image is built here at all: prove the extension is
 # actually loadable, not merely that the container started.
 ok "checking Apache AGE inside the cluster"
@@ -279,7 +332,8 @@ else
   # verify-full is the chart's default here, so a session that exists at all was checked
   # against the operator's CA and the Service's name. Check that it is encrypted too, from
   # the server's side - and that the graph's schema is the backend's, which it must create
-  # itself to be able to write to.
+  # itself to be able to write to. A new install keeps its graph in plain tables, AGE
+  # installed or not (1.44.0), so the schema is tables_<graph>, and no AGE graph is made.
   tls=""
   for _ in $(seq 1 30); do
     tls=$(sql "$primary" "SELECT bool_and(s.ssl) FROM pg_stat_ssl s JOIN pg_stat_activity a USING (pid) WHERE a.usename = 'perspective'")
@@ -287,9 +341,11 @@ else
     sleep 2
   done
   [ "$tls" = t ] || die "the backend's sessions are not all encrypted (ssl: '${tls:-no session}')"
-  owner=$(sql "$primary" "SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'perspective'")
+  owner=$(sql "$primary" "SELECT nspowner::regrole FROM pg_namespace WHERE nspname = 'tables_perspective'")
   [ "$owner" = perspective ] || die "the graph schema is owned by '${owner:-nobody}', not by the backend's role"
-  ok "the backend connects over verified TLS as a role that is not a superuser, and owns its graph"
+  graphs=$(sql "$primary" "SELECT count(*) FROM ag_catalog.ag_graph")
+  [ "$graphs" = 0 ] || die "a new install made ${graphs:-an unknown number of} Apache AGE graph(s): its graph belongs in plain tables"
+  ok "the backend connects over verified TLS as a role that is not a superuser, and owns its graph, in plain tables"
 
   restarts_before=$(kc get pods -l app.kubernetes.io/component=backend -o jsonpath='{.items[0].status.containerStatuses[0].restartCount}')
   # Killed, not deleted. A graceful delete is maintenance: the instance manager runs a
@@ -315,10 +371,15 @@ else
   payload='{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"failover-probe","namespace":"probe"}}]}'
   written=0
   for _ in $(seq 1 30); do
+    # Signed afresh each time: a v2 signature is accepted once.
+    ts=$(date +%s)
     kc run "ingestprobe-$RANDOM" --rm -i --restart=Never --quiet --image="$probe_image" --command -- \
-      wget -q -O /dev/null --header 'Content-Type: application/json' --post-data "$payload" \
+      wget -q -O /dev/null --header 'Content-Type: application/json' \
+      --header "X-PerspectiveGraph-Timestamp: $ts" \
+      --header "X-PerspectiveGraph-Signature-V2: $(sign_v2 "$ts" /ingest/k8s cluster=failover "$payload")" \
+      --post-data "$payload" \
       "http://${RELEASE}-perspectivegraph-backend:8081/ingest/k8s?cluster=failover" >/dev/null 2>&1 || true
-    n=$(sql "$promoted" "LOAD 'age'; SET search_path = ag_catalog, public; SELECT count(*) FROM cypher('perspective', \$\$MATCH (n) WHERE n.name = 'probe/failover-probe' RETURN n\$\$) AS (n agtype)")
+    n=$(sql "$promoted" "SELECT count(*) FROM tables_perspective.nodes WHERE name = 'probe/failover-probe'")
     if [ "${n:-0}" -gt 0 ]; then written=1; break; fi
     sleep 4
   done
@@ -337,36 +398,62 @@ if [ "$CONNECTOR" = "kubernetes" ]; then
 
   kc port-forward "svc/${RELEASE}-perspectivegraph-backend" 18080:8080 >/dev/null 2>&1 &
   pf=$!
-  trap 'kill $pf 2>/dev/null; cleanup' EXIT
+  trap 'kill $pf 2>/dev/null || true; wait $pf 2>/dev/null || true; cleanup' EXIT
   for _ in $(seq 1 30); do curl -s -o /dev/null http://localhost:18080/healthz && break; sleep 1; done
-  # The routes through the workload to cluster-admin, one per line.
+  # The routes through the workload to cluster-admin, one per line. Fails when the API gives no
+  # list of paths: that prints nothing too, and must not be taken for a list without the route.
   admin_routes() {
-    curl -s -X POST http://localhost:18080/graphql -H 'Content-Type: application/json' \
+    curl -sSf -m 10 -X POST http://localhost:18080/graphql -H 'Content-Type: application/json' \
+      -H "Authorization: Bearer $API_TOKEN" \
       -d '{"query":"{ attackPaths(limit:200){ nodes { name } } }"}' |
-      jq -r '.data.attackPaths[] | [.nodes[].name]
-             | select(index("cluster-admin") and index("shop/web-sa")) | join(" -> ")'
+      jq -rs '.[0].data.attackPaths[] | [.nodes[].name]
+              | select(index("cluster-admin") and index("shop/web-sa")) | join(" -> ")'
   }
   route=""
-  for _ in $(seq 1 36); do route=$(admin_routes); [ -n "$route" ] && break; sleep 5; done
+  for _ in $(seq 1 36); do route=$(admin_routes) || true; [ -n "$route" ] && break; sleep 5; done
   [ -n "$route" ] || die "the connector's pulls never produced the route through shop/web-sa to cluster-admin"
   ok "found with nothing posted: $(echo "$route" | head -1)"
   kc delete clusterrolebinding web-sa-admin >/dev/null
   gone=""
-  for _ in $(seq 1 36); do [ -z "$(admin_routes)" ] && { gone=1; break; }; sleep 5; done
-  [ -n "$gone" ] || die "the route outlived the binding it ran through"
+  for _ in $(seq 1 36); do route=$(admin_routes) && [ -z "$route" ] && { gone=1; break; }; sleep 5; done
+  [ -n "$gone" ] || die "the route outlived the binding it ran through, or the API stopped answering: ${route:-no list of paths}"
   ok "binding deleted: the next pull retracted the route"
 fi
 
 # The bus must refuse a client without credentials: events on it are trusted, and the
 # ingest webhook's signature check runs before them, not after. The backend reaching it at
-# all (--wait above) proves the password works; this proves it is required.
-ok "checking that NATS refuses an unauthenticated client"
-reply=$(kubectl --context "kind-$CLUSTER" run natsprobe --rm -i --restart=Never --quiet \
-  --image="$probe_image" --command -- sh -c \
-  "printf 'CONNECT {\"verbose\":true}\r\nPING\r\n' | nc -w 5 ${RELEASE}-perspectivegraph-nats 4222" 2>&1 || true)
+# all (--wait above) proves the password works; this proves it is required - asked from a
+# pod wearing the backend's labels, which the NetworkPolicy admits. A pod without them
+# tests the policy itself: on by default, it keeps every pod but the backend off the bus.
+#
+# The answer is read from the finished pod's log. `kubectl run -i` attaches to the running pod
+# instead, and can lose what it prints while the attach is being set up: a refusal NATS had
+# sent was lost that way and failed the job, about once in 170 runs. A probe that did not run
+# to its last line stops the script, so that it is never taken for a bus that stayed silent.
+nats_probe() { # nats_probe <pod name> [kubectl run flags]
+  local name=$1 out
+  shift
+  kc run "$name" --restart=Never "$@" --image="$probe_image" --command -- sh -c \
+    "printf 'CONNECT {\"verbose\":true}\r\nPING\r\n' | nc -w 5 ${RELEASE}-perspectivegraph-nats 4222; echo 'probe: asked'" >/dev/null || true
+  kc wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=60s >/dev/null || true
+  out=$(kc logs "$name" 2>&1 || true)
+  kc delete pod "$name" >/dev/null || true
+  case "$out" in
+    *"probe: asked"*) printf '%s\n' "$out" ;;
+    *) die "the probe $name did not run to its end:\n$out" ;;
+  esac
+}
+ok "checking that NATS refuses an unauthenticated client, even one the NetworkPolicy admits"
+reply=$(nats_probe natsprobe --labels="app.kubernetes.io/instance=${RELEASE},app.kubernetes.io/component=backend")
 case "$reply" in
   *"Authorization Violation"*) ok "nats refused it" ;;
   *) die "nats did not refuse an unauthenticated client:\n$reply" ;;
+esac
+ok "checking that the NetworkPolicy keeps every other pod off the bus"
+reply=$(nats_probe natsprobe-outsider)
+case "$reply" in
+  "probe: asked") ok "the connection never got through" ;;
+  *) die "a pod that is not the backend got an answer from NATS, or could not ask:\n$reply" ;;
 esac
 
 count=$(kubectl --context "kind-$CLUSTER" get pods --no-headers | wc -l | tr -d ' ')

@@ -1,12 +1,15 @@
 package age
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
 	"github.com/lib/pq"
+	"github.com/luiacuaniello/perspectivegraph/pkg/ontology"
 )
 
 // The four ways `LOAD 'age'` can go, and what each one has to mean. This is the
@@ -74,18 +77,23 @@ func TestIsInsufficientPrivilege(t *testing.T) {
 	}
 }
 
+// A body gets the fixed tag, so the same statement has the same text - unless it contains
+// that tag, which only a property name can; then it gets one it does not contain.
 func TestDollarTagAvoidsCollision(t *testing.T) {
-	// A body that contains a fixed tag must not get that tag back.
-	body := `RETURN '$pgdeadbeef$ injection'`
-	tag, err := dollarTag(body)
-	if err != nil {
-		t.Fatalf("dollarTag: %v", err)
+	if tag, err := dollarTag("MATCH (n) WHERE n.id = $id RETURN 1"); err != nil || tag != "$pg$" {
+		t.Errorf("an ordinary body got %q, %v; want the fixed $pg$", tag, err)
 	}
-	if !strings.HasPrefix(tag, "$pg") || !strings.HasSuffix(tag, "$") {
-		t.Errorf("unexpected tag shape: %q", tag)
-	}
-	if strings.Contains(body, tag) {
-		t.Errorf("tag %q occurs in body - would allow breakout", tag)
+	for _, body := range []string{"SET n += {`x$pg$y`: $v1}", `RETURN '$pgdeadbeef$ $pg$'`} {
+		tag, err := dollarTag(body)
+		if err != nil {
+			t.Fatalf("dollarTag: %v", err)
+		}
+		if !strings.HasPrefix(tag, "$pg") || !strings.HasSuffix(tag, "$") {
+			t.Errorf("unexpected tag shape: %q", tag)
+		}
+		if strings.Contains(body, tag) {
+			t.Errorf("tag %q occurs in body %q - would allow breakout", tag, body)
+		}
 	}
 }
 
@@ -102,12 +110,82 @@ func TestNewStoreRejectsBadGraphName(t *testing.T) {
 	}
 }
 
-func TestCypherQuoteEscapes(t *testing.T) {
-	// Single quotes and backslashes must be escaped so a value can't break out
-	// of the Cypher string literal.
-	got := cypherQuote(`a'b\c`)
-	if got != `'a\'b\\c'` {
-		t.Errorf("cypherQuote = %q", got)
+// No value reaches the SQL text. The write's statements are fixed but for the table they
+// name - two quoted, validated identifiers - and every id and property travels in a bound
+// array as agtype text. What has to hold is that each text says exactly what it was given:
+// a quote, a backslash, a dollar-quote or a Cypher clause stays inside its string, in a key
+// as in a value.
+func TestEveryValueTravelsAsAgtypeText(t *testing.T) {
+	hostile := []string{
+		`x' }) DETACH DELETE n //`,
+		`name $$ RETURN 1 $$`,
+		`$pg0123456789abcdef01$`,
+		`back\slash "double" 'single'`,
+		"tick ` }) //\nnewline ☃ <&>",
+	}
+	props := map[string]any{"a": hostile[2], "b": hostile[3], hostile[4]: hostile[0], "n": int64(7)}
+	labels, err := prepareVertices([]ontology.Node{{ID: hostile[0], Label: ontology.LabelContainer, Name: hostile[1], Properties: props}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := labels[0].vertices[0]
+	var id string
+	if err := json.Unmarshal([]byte(jsonString(v.id)), &id); err != nil || id != hostile[0] {
+		t.Fatalf("the id travels as %s, which reads back as %q (%v)", jsonString(v.id), id, err)
+	}
+	var back map[string]any
+	if err := json.Unmarshal([]byte(v.props.mapText()), &back); err != nil {
+		t.Fatalf("the properties are not one agtype map: %v\n%s", err, v.props.mapText())
+	}
+	want := map[string]any{"a": hostile[2], "b": hostile[3], hostile[4]: hostile[0], "n": 7.0, "name": hostile[1]}
+	if len(back) != len(want) {
+		t.Fatalf("the map holds %v, want %v", back, want)
+	}
+	for k, w := range want {
+		if back[k] != w {
+			t.Errorf("%q reads back as %#v, want %#v", k, back[k], w)
+		}
+	}
+	h, err := prepareEdge(ontology.Edge{Type: ontology.EdgeConnectsTo, From: hostile[3], To: hostile[4], ExploitProbability: 0.5,
+		Properties: map[string]any{"a": hostile[0], ontology.PropResolutionMethod: hostile[1]}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back = nil
+	if err := json.Unmarshal([]byte(h.props.mapText()), &back); err != nil || back["a"] != hostile[0] ||
+		back[ontology.PropResolutionMethod] != hostile[1] || back["p"] != 0.5 {
+		t.Errorf("the edge's properties read back as %v (%v)", back, err)
+	}
+}
+
+// A value is bound by the rules it was once written into the Cypher by, so what is stored
+// keeps its type: an integer stays an integer, a float a float, and a list is its JSON text.
+// A number agtype cannot hold fails the write rather than storing something else.
+func TestAgtypeValueKeepsTheTypeTheLiteralHad(t *testing.T) {
+	for _, c := range []struct {
+		in   any
+		want string
+	}{
+		{nil, "null"},
+		{true, "true"},
+		{`a"b\c`, `"a\"b\\c"`},
+		{1.7e9, "1.7e+09"}, // json.Marshal writes 1700000000, which agtype reads as an integer
+		{3.0, "3"},
+		{-0.5, "-0.5"},
+		{7, "7"},
+		{int64(1_700_000_000), "1700000000"},
+		{json.Number("12"), "12"},
+		{[]string{"a"}, `"[\"a\"]"`},
+	} {
+		got, err := agtypeValue(c.in)
+		if err != nil || got != c.want {
+			t.Errorf("agtypeValue(%#v) = %q, %v; want %q", c.in, got, err, c.want)
+		}
+	}
+	for _, bad := range []any{math.NaN(), math.Inf(1), json.Number("1} RETURN 1 //")} {
+		if got, err := agtypeValue(bad); err == nil {
+			t.Errorf("agtypeValue(%#v) = %q, want an error", bad, got)
+		}
 	}
 }
 

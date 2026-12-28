@@ -2,14 +2,16 @@ package graph
 
 import (
 	"context"
+	"fmt"
 	"sort"
-	"strings"
 	"sync"
+
+	"github.com/luiacuaniello/perspectivegraph/internal/tenant"
 )
 
 // DefaultTenant is the tenant a single-tenant deployment (and any event with no
 // tenant) maps to.
-const DefaultTenant = "default"
+const DefaultTenant = tenant.Default
 
 // StoreFactory creates the backing store for a tenant (e.g. an Apache AGE graph
 // named per-tenant, or a fresh in-memory store).
@@ -60,6 +62,19 @@ func (m *Manager) For(ctx context.Context, tenant string) (*VersionedStore, erro
 	return vs, nil
 }
 
+// Open opens the store of every tenant named, as For does, and stops at the first that
+// fails. Startup opens the tenants the configuration names with it: a tenant opened only
+// at its first write was not analysed until then, and the API served it as an empty
+// graph - so after every restart its board read "no attack paths" over a full graph.
+func (m *Manager) Open(ctx context.Context, tenants ...string) error {
+	for _, t := range tenants {
+		if _, err := m.For(ctx, t); err != nil {
+			return fmt.Errorf("tenant %q: %w", NormalizeTenant(t), err)
+		}
+	}
+	return nil
+}
+
 // Lookup returns a tenant's store if it already exists, and never creates one.
 //
 // Reads go through here. A tenant used to be created by the first reference of any
@@ -100,20 +115,6 @@ func (m *Manager) Close() error {
 }
 
 // NormalizeTenant lowercases and reduces a tenant id to [a-z0-9_], so it is safe
-// to embed in a graph/index name; empty → DefaultTenant.
-func NormalizeTenant(t string) string {
-	t = strings.ToLower(strings.TrimSpace(t))
-	if t == "" {
-		return DefaultTenant
-	}
-	var b strings.Builder
-	for _, r := range t {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '_':
-			b.WriteRune(r)
-		default:
-			b.WriteRune('_')
-		}
-	}
-	return b.String()
-}
+// to embed in a graph/index name; empty → DefaultTenant. It is tenant.Normalize, the one
+// spelling every store keys a tenant by.
+func NormalizeTenant(t string) string { return tenant.Normalize(t) }

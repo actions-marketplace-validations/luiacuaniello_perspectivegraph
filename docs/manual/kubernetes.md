@@ -9,10 +9,19 @@ version you can pin, verify and name in a change record:
 ```bash
 # Install a pinned release straight from the registry
 helm install perspective oci://ghcr.io/luiacuaniello/charts/perspectivegraph \
+  --set secrets.generate=true \
   --set github.token=$GITHUB_TOKEN \
   --set opensearch.url="" \
-  --version 1.39.2 # x-release-please-version
+  --version 1.44.1 # x-release-please-version
 ```
+
+A default install runs the production profile: the API and ingest are authenticated, and
+NetworkPolicies let only the backend reach the bundled database and broker. So the chart
+won't render until it knows where the credentials come from. `secrets.generate=true`, above,
+has it generate them and keep them across upgrades, and the install notes print how to read
+the admin token back; [hardening a real deployment](#hardening-a-real-deployment-beyond-a-trusted-cluster)
+has the other ways. For a trial in a cluster you trust, `--set backend.env=demo` installs it
+unauthenticated instead.
 
 The chart is cosign-signed like the images. Verify it before it templates anything into
 your cluster - a chart is a description of what will run with cluster credentials, so an
@@ -22,7 +31,7 @@ unverified one is a larger hole than an unverified image:
 cosign verify \
   --certificate-identity-regexp 'https://github.com/luiacuaniello/perspectivegraph/.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  ghcr.io/luiacuaniello/charts/perspectivegraph:1.39.2 # x-release-please-version
+  ghcr.io/luiacuaniello/charts/perspectivegraph:1.44.1 # x-release-please-version
 ```
 
 The chart declares `kubeVersion: >= 1.21.0-0` (the floor is `policy/v1`
@@ -32,18 +41,22 @@ the `oci://…` reference for `deploy/helm/perspectivegraph`:
 
 ```bash
 helm install perspective deploy/helm/perspectivegraph \
+  --set secrets.generate=true \
   --set github.token=$GITHUB_TOKEN
 ```
 
 Bring your own Postgres/NATS by disabling the bundled ones and pointing the chart at
 the external endpoints. Read
 [the database matrix](../OPERATIONS.md#3-the-database-postgresql--apache-age) before you
-pick one: Apache AGE is a managed offering on Azure only, so on AWS and GCP "external"
-means an instance you run - or one the chart hands to CloudNativePG, the
+pick one: any PostgreSQL, managed or not, holds the graph in plain tables, where
+`graph.store: auto` puts a new install. Apache AGE, deprecated since 1.44.0, is only for an
+install whose graph is still in it, and a managed offering on Azure only. To run the
+database inside the cluster instead, the chart can hand it to CloudNativePG, the
 [next section](#a-production-database-cloudnativepg).
 
 ```bash
 helm install perspective deploy/helm/perspectivegraph \
+  --set secrets.generate=true \
   --set postgres.enabled=false \
   --set postgres.externalHost=my-postgres.example.internal \
   --set postgres.auth.user=perspective --set postgres.auth.password=… \
@@ -51,15 +64,19 @@ helm install perspective deploy/helm/perspectivegraph \
   --set nats.externalUrl=nats://my-nats.example.internal:4222
 ```
 
-The external Postgres must have the [Apache AGE](https://age.apache.org/)
-extension installed and the graph created (see
+The external Postgres needs no extension: on its first start the backend creates the
+graph's schema of plain tables, which its role owns, so the role needs `CREATE` on the
+database ([what the engine needs of it](../OPERATIONS.md#what-the-engine-needs-of-it)). A
+graph still kept in [Apache AGE](https://age.apache.org/) needs the extension installed and
+the graph created (see
 [`deploy/postgres/init-age.sql`](../../deploy/postgres/init-age.sql)). All knobs:
 [`deploy/helm/perspectivegraph/values.yaml`](../../deploy/helm/perspectivegraph/values.yaml).
 
 ## A production database: CloudNativePG
 
-The bundled Postgres is one pod: no replica, no TLS, no backups. On AWS and GCP no managed
-PostgreSQL offers Apache AGE, so the chart can hand the database to
+The bundled Postgres is one pod: no replica, no TLS, no backups. Where a managed PostgreSQL
+is not what you want - or the graph is still kept in Apache AGE, which no managed PostgreSQL
+on AWS and GCP offers - the chart can hand the database to
 [CloudNativePG](https://cloudnative-pg.io), the Kubernetes operator for PostgreSQL. The
 database stays inside your cluster, and the operator runs it:
 
@@ -77,10 +94,11 @@ database stays inside your cluster, and the operator runs it:
 - **Backups with point-in-time recovery**, through the operator's Barman Cloud plugin: the
   WAL is archived continuously to object storage and a base backup is taken on a schedule,
   so a restore can stop at any moment rather than at the last backup.
-- **The engine's own requirements, set for you.** AGE is preloaded, because the backend's
-  role is not a superuser and cannot load it; the bootstrap creates the extension and the
-  grants [the database section](../OPERATIONS.md#what-the-engine-needs-of-it) lists, and the
-  backend creates its graph, so it owns the schema.
+- **The engine's own requirements, set for you.** The backend creates its graph - a new
+  install's in plain tables - so it owns the schema. AGE is preloaded too, for a graph
+  still kept there, because the backend's role is not a superuser and cannot load it; the
+  bootstrap creates the extension and the grants
+  [the database section](../OPERATIONS.md#what-the-engine-needs-of-it) lists.
 
 The operator runs **the same image as the bundled database**,
 `ghcr.io/luiacuaniello/perspectivegraph-postgres`: PostgreSQL 17 and Apache AGE on Alpine,
@@ -132,15 +150,15 @@ and the backend's credentials come from the Secret the operator generates, so ne
 `postgres.auth.password` nor a `POSTGRES_PASSWORD` in `secrets.existingSecret` is used.
 `instances`, `storage.size`, `storage.storageClass`, `resources` and `parameters` size it;
 [`values.yaml`](../../deploy/helm/perspectivegraph/values.yaml) has every value. With
-`networkPolicy.enabled`, the database pods accept only the backend, each other
+`networkPolicy.enabled`, on by default, the database pods accept only the backend, each other
 (replication) and the operator's namespace (`operatorNamespace`, default `cnpg-system`).
 Without `backup.objectStore` there are no backups, and the release notes say so.
 
 **4. Restore** by bootstrapping a new cluster from the `ObjectStore`
 ([recovery](https://cloudnative-pg.io/docs/1.30/recovery/)). Two lines matter beyond the
-operator's own example: the new cluster must preload AGE, and must run as the image's uid,
-or it starts but cannot read what it restored. `serverName` is the cluster the backups came
-from:
+operator's own example: the new cluster must run as the image's uid, or it starts but
+cannot read what it restored, and preload AGE as the chart's cluster does, which a graph
+still kept there needs. `serverName` is the cluster the backups came from:
 
 ```yaml
 apiVersion: postgresql.cnpg.io/v1
@@ -225,22 +243,28 @@ Demo only: locally-built images + Keycloak in `start-dev`.
 
 ## Hardening a real deployment (beyond a trusted cluster)
 
-The default chart runs **unauthenticated with in-memory governance** - fine for a
-demo inside a trusted cluster, but this tool is a *map of how to attack the org*,
-so anything reachable beyond that boundary must turn the controls on. The chart
-surfaces them as first-class values:
+The default chart runs the **production profile**: it authenticates the API and ingest,
+and closes the bundled database and broker to everything but the backend. It still keeps
+**governance in memory** until a volume holds it, and the credentials have to come from
+somewhere you choose. This tool is a *map of how to attack the org*, so anything reachable
+beyond a trusted cluster needs all of it. The chart surfaces the controls as first-class
+values:
 
 ```bash
 helm install perspective deploy/helm/perspectivegraph \
   --set auth.apiTokens="$(openssl rand -hex 16):admin" \   # bearer auth on the API (token:role[:tenant])
   --set ingest.hmacSecret="$(openssl rand -hex 16)" \      # scanners must sign ingest bodies
   --set persistence.enabled=true \                         # PVC for the governance stores + audit log
-  --set graph.ttl=168h \                                   # prune stale assets (phantom paths)
-  --set networkPolicy.enabled=true                         # only the backend reaches NATS and Postgres
+  --set graph.ttl=168h                                     # prune stale assets (phantom paths)
 ```
 
-- **`auth.apiTokens` / `auth.oidc.*`** - without a token the API is open; set
-  static tokens and/or OIDC (`issuer`/`audience`/`jwksUrl`). `auth.apiRateRps` /
+`backend.env: demo` turns the authentication off, for a trial in a cluster you trust: the
+chart then renders without any credential, and the release notes carry a ⚠.
+
+- **`auth.apiTokens` / `auth.oidc.*`** - static tokens and/or OIDC (`issuer`/`audience`/
+  `jwksUrl`). With `ingest.hmacSecret` they are one way to give the production profile its
+  credentials; `secrets.generate` and `secrets.existingSecret`, below, are the others, and
+  the chart refuses to render with none of the three. `auth.apiRateRps` /
   `auth.ingestRateRps` cap per-IP request rates (0 disables).
 - **`ingest.hmacSecret` / `ingest.hmacSecrets`** - HMAC-sign ingestion so nobody
   can forge scanner data on the open ingest port.
@@ -280,18 +304,20 @@ helm install perspective deploy/helm/perspectivegraph \
   own). Both are kept across `helm upgrade`; a `helm template` render (Argo CD, Flux)
   cannot read the cluster, so there set `postgres.auth.password` and
   `nats.auth.password` - or bring `secrets.existingSecret` and `nats.auth.existingSecret`.
-- **`networkPolicy.enabled`** - only the backend may open a connection to the bundled
-  NATS and Postgres; `networkPolicy.backendFrom` (the ingress controller's namespace,
-  say) also closes the backend to the rest of the cluster. It needs a CNI that enforces
-  NetworkPolicy - which is why NATS authenticates too.
+- **`networkPolicy.enabled`** (on by default) - only the backend may open a connection to
+  the bundled NATS and Postgres; anything else that talked to them, a backup job say, goes
+  in `networkPolicy.postgresFrom`. The backend and the dashboard stay open to the cluster,
+  so the ingress controller reaches them wherever it runs; `networkPolicy.backendFrom` (the
+  ingress controller's namespace, say) closes the backend to everyone else. It needs a CNI
+  that enforces NetworkPolicy - which is why NATS authenticates too.
 - **`nats.persistence.enabled`** (default on) keeps the event stream on a volume, so a
   NATS restart does not lose queued events, dead letters, or the record a merge gate
   waits on.
-- The release prints a ⚠ in `NOTES` whenever auth or persistence is left off, so
-  an insecure exposure is never silent.
+- The release prints a ⚠ in `NOTES` whenever auth (in the demo profile) or persistence
+  is left off, so an insecure exposure is never silent.
 - **Startup ordering** - the backend has `initContainers` that block on the bundled
   Postgres:5432 and NATS:4222 before it boots, so a fresh install connects to
-  Apache AGE on the first try instead of crash-looping on NATS or *silently* falling
+  its database on the first try instead of crash-looping on NATS or *silently* falling
   back to the in-memory graph when Postgres is slow. (External Postgres/NATS are
   assumed reachable and aren't gated.)
 
@@ -332,17 +358,20 @@ code is actually reachable in the running stack:
 
 - **Agentless connectors** - `--set connectors.enabled='{aws,azure}'` pulls cloud
   posture on a schedule (`connectors.interval`); the AWS connector runs from bundled
-  fixtures unless `connectors.aws.mode=sdk` (then `connectors.aws.region` + an
-  assumable read-only `connectors.aws.roleArn`); the Azure connector runs from
+  fixtures unless `connectors.aws.mode=sdk` (then set `connectors.aws.region`, and
+  `connectors.aws.roleArn` only to read other accounts); the Azure connector runs from
   fixtures (`connectors.azure.mode`), mapping normalized `az` state onto the
   `cloudnet` shape.
 - **SSO login** - `auth.oidc.clientId` / `authorizeUrl` / `tokenUrl` / `scopes` are
   the SPA-facing coordinates the dashboard login gate reads from `GET /auth/config`
   to run the Authorization-Code + PKCE flow (the `issuer`/`audience`/`jwksUrl` trio
-  above does the server-side token verification).
+  above does the server-side token verification). The page calls `tokenUrl` itself, so the
+  chart also adds it to the dashboard's Content-Security-Policy, and refuses to render an
+  address a policy cannot name. The IdP has to accept requests from the dashboard's origin
+  ([SSO login](security.md#multi-tenant-isolation--sso-login)).
 - **Dev workflow** - `github.token` turns the PR comment / merge-gate status and
-  remediation-as-PR from dry-run into live; `github.dashboardUrl` is the link those
-  comments point back to.
+  remediation-as-PR from dry-run into live; `github.dashboardUrl` is the dashboard's
+  address, where a merge-gate status links to that commit's page.
 - **AI-native layer (Claude or HuggingFace)** - `ai.apiKey` (Anthropic) enables
   `/ai/*` (NL query, exec summary, path explain); empty keeps it self-gated off.
   `ai.hf.token` is the free OpenAI-compatible alternative, used when `ai.apiKey` is

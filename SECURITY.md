@@ -70,10 +70,11 @@ Please give us a reasonable window to ship a fix before any public disclosure.
 
 ## How a fix is disclosed
 
-Every confirmed vulnerability gets a GitHub Security Advisory with a CVE, whoever found
-it: a reporter, or the maintainers' own review. The advisory names the versions affected
-and the version that fixes it, so an operator can tell whether a deployment is exposed
-without reading the code. They are listed on the
+Every confirmed vulnerability gets a GitHub Security Advisory, whoever found it: a
+reporter, or the maintainers' own review. We request a CVE for an advisory when someone
+needs one: say so in your report, or open an issue once the advisory is public. The
+advisory names the versions affected and the version that fixes it, so an operator can
+tell whether a deployment is exposed without reading the code. They are listed on the
 [advisories page](https://github.com/luiacuaniello/perspectivegraph/security/advisories).
 
 The release that carries a fix says so where each kind of user looks:
@@ -124,7 +125,8 @@ full trust-boundary and asset analysis and the operator checklist. The controls 
 - **`INGEST_HMAC_SECRET`** - signed ingestion so scanner data can't be forged.
 - **`STORE_ENCRYPTION_KEY`** - AES-256-GCM at-rest encryption of the governance
   stores and the audit log, with a random key of 64 hex characters (a production
-  deployment refuses a passphrase).
+  deployment refuses a passphrase). A record the key did not seal is refused;
+  `perspectivegraph seal-stores` seals, once, what was written before the key.
 - **`EXPORT_SIGNING_KEY`** - Ed25519-signed OSCAL/SIEM exports a consumer can verify.
 - **`AUDIT_LOG_PATH`** - tamper-evident, hash-chained audit log of reads and writes
   (verify with `perspectivegraph verify-audit <file>`, or `verify-audit -postgres` when
@@ -132,19 +134,23 @@ full trust-boundary and asset analysis and the operator checklist. The controls 
 - **`AUTH_LOCKOUT_THRESHOLD` / `EXFIL_ALERT_THRESHOLD`** - brute-force lockout and
   exfiltration alerting.
 
-A default install is unauthenticated by design for a trusted-cluster demo; the
-process logs a loud warning, and the Helm chart prints one in its notes, whenever
-auth or persistence is left off.
+A default Helm install is authenticated: the chart runs the production profile and will
+not render until the API credential and the ingest secret have a source (generated,
+your own Secret, or values). Only the demo profile, asked for by name
+(`backend.env=demo`, or `make demo`), runs open, for a trusted-cluster trial; the process
+logs a loud warning, and the Helm chart prints one in its notes, whenever auth or
+persistence is left off.
 
 ## Our own supply chain
 
 The project holds itself to the bar it sets: CI runs `gosec` (SAST), **CodeQL**
 (semantic taint analysis of the Go and TypeScript code, and of the workflows themselves),
-`gitleaks` (secret scan), `govulncheck`, and a Trivy image scan; backend images are
-distroless, non-root, read-only-rootfs, and digest-pinned. GitHub Actions are pinned to
-commit SHAs, and Dependabot keeps them current along with every base image and the
-compose files' images; a test fails when a Dockerfile has no Dependabot entry. An OpenSSF
-Scorecard workflow tracks the repo's posture.
+`gitleaks` (secret scan), `govulncheck` (on the engine and on the Caddy the single-VM
+recipe builds), and a Trivy image scan; backend images are distroless, non-root,
+read-only-rootfs, and digest-pinned. GitHub Actions are pinned to commit SHAs, and
+Dependabot keeps them current along with every base image and the compose files' images; a
+test fails when a Dockerfile has no Dependabot entry. An OpenSSF Scorecard workflow tracks
+the repo's posture.
 
 The collector **parse boundary** - where attacker-influenceable scanner/cloud/cluster
 dumps become events - is **fuzzed** (`internal/ingestion/fuzz`, Go native fuzzing, OSS-Fuzz
@@ -160,7 +166,7 @@ run them:
 ```bash
 # The release you run; the dashboard and database images (perspectivegraph-dashboard,
 # perspectivegraph-postgres) verify the same way.
-IMG=ghcr.io/luiacuaniello/perspectivegraph:v1.39.2 # x-release-please-version
+IMG=ghcr.io/luiacuaniello/perspectivegraph:v1.44.1 # x-release-please-version
 ID_RE="^https://github.com/luiacuaniello/perspectivegraph/.github/workflows/"
 ISSUER=https://token.actions.githubusercontent.com
 

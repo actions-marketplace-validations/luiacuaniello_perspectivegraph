@@ -54,7 +54,8 @@ $(echo "$unreadable" | sed 's/^/  /')
 fi
 
 if [ -n "${AWS_ACCESS_KEY_ID:-}" ]; then as="the credentials in your environment"; else as="profile ${AWS_PROFILE:-default}"; fi
-say "starting the stack with live AWS reads ($as${AWS_ROLE_ARN:+, assuming $AWS_ROLE_ARN})"
+role="${AWS_CONNECTOR_ROLE_ARN:-${AWS_ROLE_ARN:-}}" # as the engine takes them
+say "starting the stack with live AWS reads ($as${role:+, assuming $role})"
 docker compose -f docker-compose.yml -f docker-compose.demo.yml -f docker-compose.aws.yml --profile app up -d
 
 # The connectors pull once as the backend starts, then every CONNECTOR_INTERVAL.
@@ -71,7 +72,7 @@ for _ in $(seq 1 90); do
 done
 [ -n "$pulled" ] || die "no pull completed within three minutes; see: docker compose logs backend"
 case "$status" in
-  *'"lastOk":false'*) die "the pull failed - the error is the AWS SDK's: $status" ;;
+  *'"lastOk":false'*) die "the last pull ended in an error; what it could read, if anything, is on the dashboard, http://localhost:3000: $status" ;;
 esac
 say "the pull succeeded: $status"
 say "the dashboard is on http://localhost:3000 - attack paths appear after the next analyzer pass (ANALYZER_INTERVAL, 30s)"

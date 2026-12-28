@@ -17,6 +17,1413 @@ digest, take the backup, stage it.
 
 ---
 
+## 1.44.2
+
+### The AWS connector: it asks again which account it reads
+
+**Affects you if** the AWS connector runs in `sdk` mode, or the merge gate with `aws-region`, and
+AWS STS does not always answer it, or never does.
+
+The connector asks STS which account it reads. It asked only once, at its first run. When that
+failed, it filed the account's instances, VPCs and APIs without the account id until the engine was
+restarted: a second copy of the ones it had read before, or that another source reports. What was
+deleted or repaired in AWS stayed in the graph, and `GET /connectors` said that all was well.
+
+It now asks until AWS answers: once more in the same run, then in every run after it. A run that
+ends without an answer publishes what it read and reports an error: `lastError` in
+`GET /connectors` says `AWS did not say which account this is`, and the run counts as `error` in
+`perspectivegraph_connector_runs_total`. The merge gate with `aws-region` says it too: a run that
+finds no route is then `unknown`, which fails the build unless `allow-unknown` is set.
+
+What to do:
+
+- Nothing, if no run ends in that error, and no log of an earlier version says
+  `could not determine the account id` (once, at its first run; the log goes with its container).
+  The graph tells too: in `{ graph { nodes { label name account } } }`, a `VirtualMachine`, a `VPC`
+  or an `API` with no `account` was filed by such a run, or comes from another source.
+- If every run ends in it, the engine, or the gate's job, reaches the other AWS services but not
+  STS, or not within ten seconds. Let it reach `sts.<region>.amazonaws.com`, for the Region it
+  reads.
+- What such a run of the engine filed stays in the graph even once it is deleted or repaired in AWS,
+  and its instances, VPCs and APIs stay beside the copies with the id. `GRAPH_TTL` (off by default)
+  prunes them. Or start from an empty graph. A run of the gate keeps nothing.
+- A route through the copy with the account id and the same route through the copy without it have
+  different ids: suppressions and tickets recorded on the second do not carry over to the first.
+  Triage those routes again.
+
+### An IAM policy whose one statement is not in a list
+
+**Affects you if** the account the engine reads, an IAM dump you send it, or a Terraform plan you
+gate has a policy written with `"Statement": { … }` in place of `"Statement": [ … ]`.
+
+IAM accepts a single statement without the list and gives it back as it was written. The engine did
+not accept that form: one such policy made it drop all the IAM data that came with it - every user,
+role, group and permission of the account - and made the merge gate stop on the whole plan. The
+error was `decode get-account-authorization-details: json: cannot unmarshal object`, in `lastError`
+of `GET /connectors`, in the answer to a dump, or in the gate's output. The two forms are now read
+alike.
+
+What to do: nothing for the connector and the gate. If you have seen that error, the account's
+identities and the routes through them appear at the next run, and the gate gives those plans a
+verdict. A dump refused with it was not kept: send it again.
+
+### On EKS, the AWS connector reads the Region and the roles you set
+
+**Affects you if** the AWS connector runs in `sdk` mode, and either the backend is on EKS with an
+IAM role bound to its service account, by EKS Pod Identity or by IRSA, or the roles you gave the
+connector include the one the engine itself runs with.
+
+EKS adds variables of its own to a pod whose service account has a role: `AWS_REGION`, the
+cluster's Region, and, with IRSA, `AWS_ROLE_ARN`, the pod's role. They took the place of the values
+the chart passes in its ConfigMap. So the connector read the cluster's Region, whatever
+`connectors.aws.region` said. With IRSA it also ignored `connectors.aws.roleArn` and tried to assume
+the pod's own role. AWS refuses that unless the role's trust policy names the role itself, so the
+connector read nothing. With EKS Pod Identity, on ECS and on EC2, the same happened to the engine's
+own account when its role was among those you gave.
+
+The connector now reads the Region you set, and a role that the engine runs with is used as it is.
+The chart passes `connectors.aws.roleArn` in a variable that only the engine reads,
+`AWS_CONNECTOR_ROLE_ARN`, which wins over `AWS_ROLE_ARN`.
+
+What to do:
+
+- If `connectors.aws.region` names a Region other than the cluster's, the connector reads that one
+  from now on. To keep reading the cluster's, remove the setting. What the connector read in the
+  cluster's Region stays in the graph: `GRAPH_TTL` (off by default) prunes it, or start from an
+  empty graph.
+- With IRSA, check `connectors.aws.roleArn`, which now takes effect. If it is empty, the connector
+  reads the pod's own account.
+- If you name roles, only their accounts are read. To have the engine's own account read too, add the
+  engine's own role, if it may read there. With EKS Pod Identity, on ECS and on EC2 this works from
+  now on.
+- If you write your own manifests, set `AWS_REGION` in the container's `env`, not in a ConfigMap
+  read with `envFrom`: EKS's value replaces the second, not the first. Put the roles in
+  `AWS_CONNECTOR_ROLE_ARN`, and leave `AWS_ROLE_ARN` out of `env`: with it there, IRSA gives the pod
+  no role.
+- With EKS Pod Identity and roles in other accounts, deploy `deploy/aws` again in every account: its
+  roles now allow `sts:TagSession` too. EKS Pod Identity tags the backend's session, AWS passes the
+  tags on to every role it assumes, and a role that does not allow them can refuse it. With roles
+  of your own, allow `sts:TagSession` in them, or turn the tags off in the association:
+  `--disable-session-tags` of `aws eks update-pod-identity-association`.
+
+### The alerts on failing connectors and on dropped events
+
+**Affects you if** you loaded `prometheus-alerts.yaml` or imported `grafana-dashboard.json`, from
+`deploy/observability`.
+
+`PerspectiveGraphConnectorFailing` looked back 15 minutes and waited 15, which is how often a
+connector runs by default. Between two failed runs the count went back to zero for a moment, so the
+alert never fired for a connector that failed at every run. Both times are 30 minutes now, and it
+fires after two failed runs in a row. `PerspectiveGraphDeadLettering` had the same fault for a source
+that comes at intervals, such as a cluster's dump every 30 minutes, and it watched each replica by
+itself. Both its times are an hour now, and it adds the replicas up.
+
+What to do:
+
+- Load the new `prometheus-alerts.yaml`, and import the dashboard again: its panel on connector
+  runs looks back 30 minutes now too.
+- If your `CONNECTOR_INTERVAL` is longer than 15 minutes, set `[30m]` and `for: 30m` in the first
+  rule to twice your interval, and `[30m]` in the panel.
+- If a source comes less often than every 30 minutes - one you send, or a connector with a longer
+  interval - set `[1h]` and `for: 1h` in the second rule to twice its interval.
+
+### The dashboard: "Sign in with SSO" works again
+
+**Affects you if** the dashboard offers "Sign in with SSO".
+
+With `OIDC_TOKEN_URL` (`auth.oidc.tokenUrl`) set, such a sign-in ends with a request from the page to
+that address. Since 1.5.1 the dashboard's Content-Security-Policy has allowed the page to call its own
+server only, so the browser blocked the request, and every sign-in stopped at its last step. A pasted
+token worked. The policy now allows that one address as well.
+
+What to do:
+
+- With the compose files or the chart, nothing for the policy: the dashboard's container gets the
+  address too. It does not start, and the chart does not render, on one a policy cannot name, such as
+  an IPv6 address.
+- If you mounted an nginx config of your own to get SSO working, its policy is left as it is. Remove
+  the config, or check that its `connect-src` still allows the address: the container's log says so
+  when it does not name it.
+- If you run the dashboard's image another way, set `OIDC_TOKEN_URL` on it too. If another web server
+  of yours serves the page, add the address to the `connect-src` of its policy.
+- The identity provider must accept requests from the dashboard's origin, and issue an access token
+  the engine can check. The sign-in screen says so if it does not, and
+  [the manual](manual/security.md#multi-tenant-isolation--sso-login) has the settings for Entra,
+  Keycloak, Auth0 and Okta.
+- A sign-in has to start from the dashboard. An address that brings a token or a code this tab did not
+  ask for is refused; a token in the address used to be taken from anybody.
+
+A session still lasts as long as its token, but its end now shows: the sign-in screen comes back and
+says why, and signing in returns to the same page. The dashboard used to report "backend unreachable"
+and go on asking. The two exports work behind a sign-in too: they were plain links, which carry no
+credential.
+
+### The API says why it refuses a credential, and locks out guesses only
+
+**Affects you if** people sign in through an identity provider, you raised or lowered
+`AUTH_LOCKOUT_THRESHOLD`, or something of yours reads the API's 401.
+
+Every refusal was a 401, and every token the engine did not accept counted toward the lockout, which
+goes by address, even the same one sent again. So one dashboard left open with an expired token
+locked out everybody behind the same proxy: within about two minutes at the default threshold of 50,
+within half a minute at the single-VM recipe's 10. When the identity provider did not answer once its
+keys were an hour old, everybody was refused, and counted, until it did.
+
+- What counts now is the number of different wrong credentials from one address: the same one sent
+  again counts once. One that has expired does not count, nor one that cannot be checked, nor a genuine
+  one whose time has not come, because the engine's clock is behind.
+- An account that is signed in but has no role gets 403, and so does a token that names no tenant
+  where there are several. While the provider's signing keys cannot be fetched, a token gets 503 with
+  a `Retry-After`. The rest stays 401.
+- The answer carries the reason, in `errors[0].extensions.code`:
+  [the list](manual/security.md#multi-tenant-isolation--sso-login).
+- Keys the provider published stay good for 24 hours while it does not answer with a list of keys, as
+  long as the backend is not restarted; it was one hour. One it withdraws still goes within the hour,
+  as long as it answers.
+- A token's dates allow for 30 seconds between the provider's clock and the engine's.
+
+What to do:
+
+- If you raised the threshold because offices were locked out, set it back.
+- A script or a gateway of yours that knows a refused user by the 401 has to take a 403 that carries a
+  code too. A 403 without one is what it was: that role, or a visitor, may not do that.
+- `perspectivegraph_auth_denied_total` has four more reasons, `expired_credential`, `early_credential`,
+  `no_tenant` and `unverified_credential`; they were counted as `invalid_credential`. The shipped alert
+  on refused credentials leaves them out. The one on 5xx answers counts the 503s, so it can fire while
+  only the identity provider is down. `write_forbidden` counts refused changes only: every page a viewer
+  opened used to add one. In the audit log, `auth.deny` now has a `reason`.
+- To stop trusting a stolen signing key at once, withdraw it at the provider and restart the backend.
+  Everybody still signed in with that key then counts as one wrong credential, so where many share an
+  address, raise `AUTH_LOCKOUT_THRESHOLD` for that restart.
+
+### The chart: the dashboard passes on where a request comes from
+
+**Affects you if** you set `backend.trustedProxyCidrs`.
+
+The chart's dashboard now adds the address each request came from to `X-Forwarded-For`, as the
+dashboard's image does under Compose. With an ingress in front, the backend finds two proxies there:
+the dashboard and the ingress controller.
+
+What to do: check that the range holds both, as the cluster's pod CIDR usually does. If it holds only
+one of them - the ingress controller's, as these pages used to say, or the dashboard's - the rate
+limit and the lockout count everybody who comes through the other as one.
+
+The dashboard's pods now restart when their configuration changes, so this upgrade restarts them once.
+
+---
+
+## 1.44.1
+
+### The merge gate: more of what a plan's Elastic IPs and network interfaces reach
+
+**Affects you if** the gate reads Terraform plans with Elastic IPs or network interfaces, above
+all ones that reach an instance the plan does not manage.
+
+The reader missed some of the routes these open, and a plan that opened one could pass:
+
+- more of how a plan's Elastic IPs and network interfaces reach its instances is read as the
+  plan leaves them;
+- an Elastic IP or a network interface of the plan that reaches an instance the plan does not
+  manage can be listed as outside the plan, and so can a network interface the plan manages that
+  has a public or IPv6 address and that it attaches to no instance;
+- a network interface the plan manages that was there before the plan, attached to one of its
+  instances where the internet may reach it, can be listed as outside the plan too: an address
+  bound to it outside the plan does not show in the plan, and a data source read while planning
+  shows it;
+- an attachment of a network interface that the plan does not settle - one written with
+  `count.index`, say - is listed as known only after apply whatever addresses the interface has;
+- what lies outside the plan can be listed again where the plan changes what lies beyond the
+  instance a route through it reaches - what that instance's role may do, say - though the route
+  itself is as it was.
+
+A plan that passed can now block, or come back `unknown`.
+
+The advice an `unknown` verdict gives goes by what it lists. It named `aws-region` for all of it,
+though a live read settles neither a network interface the plan does not describe nor an instance
+outside the plan, and named it where the account had been read already. It now names
+`aws-region` only where a live read can settle something listed and the run did not read the
+account, and, for the rest, the configuration or a check by hand. Server mode, which reads no
+account, sends to local mode for it. The GitHub Action, whose summary said of every such verdict
+that the estate had been read only in part, now says what is not known and prints the advice;
+`gate -json` carries it as `advice`.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise settle what the
+verdict lists as [the manual](manual/ci-gate.md#the-merge-gate-github-action-cli-and-trivy-plugin)
+says, or set `allow-unknown`.
+
+### The merge gate: what a plan uses and another configuration manages
+
+**Affects you if** the gate reads Terraform plans - above all plans whose resources use something the
+plan does not hold (a security group, a route table, a network ACL, a load balancer, an API, a role,
+a policy, a function or a bucket that another configuration, or the console, manages), or made with
+`-target`, but also plans that hold everything, as the list below says - or if it runs in server mode
+or with an `estate` file, whatever the report.
+
+The reader took much of what a plan names and does not hold for nothing: a security group without
+rules, a route table without routes, a role that may do nothing. A plan that opened a route through
+one could pass. The gate now judges the change a second time with each of these taken for the most
+it could be, and a route that opens only then makes the run `unknown`: what the route rests on is
+listed as outside the plan. It never blocks on one.
+[The manual](manual/ci-gate.md#the-merge-gate-github-action-cli-and-trivy-plugin) says what is judged
+so, and what settles it.
+
+More of what the plan does hold is read as it will be, too:
+
+- **Network**: a VPC's default security group, main route table and default network ACL, whether the
+  plan adopts them, names them through the VPC, or takes them out of the configuration, which leaves
+  them as they are; the table and the ACL a subnet falls back to when it loses its own, or the plan
+  destroys it, for IPv4 and for IPv6 each; an ACL the plan holds in part, where an entry it does not
+  hold may come before one that denies, or before one the plan gives another number; a subnet the
+  configuration also reads as a data source; the entries of a managed prefix list, and one the plan
+  adds to a list it does not hold.
+- **Load balancers and ECS services**: a target registered by any private address of an instance, in
+  the target group's own VPC where two use the same addresses; an ECS service in `bridge` or `host`
+  mode that a load balancer or a Cloud Map service leads to, and one that names no security group,
+  which gets its VPC's default one; and the task definition revision a service runs. Where the plan
+  registers a revision and leaves the service on the one it has, the new one's role is no longer read
+  as the service's: a route through it is `unknown`. A revision the plan does not hold is still read
+  with the role of the one the state holds, and can now be listed as outside the plan.
+- **APIs and functions**: a function URL created with `authorization_type = "NONE"`, which the AWS
+  provider opens to everyone by itself; each of a function's URLs; functions of one name in more than
+  one Region; a REST API whose resource policy is removed; the function an integration names through a
+  stage variable; the ECS services behind a private integration with Cloud Map; the functions and load
+  balancers an OpenAPI document names, also one given by `aws_api_gateway_rest_api_put`; the function a
+  new API calls, where the plan does not say its Region, which the provider takes from a variable or
+  from the environment; a permission that lets an API call a function, where no route the plan holds is
+  known to lead there; and what an API goes on serving: AWS serves it as last deployed, so a route the
+  plan takes away, or puts behind an authorizer, stays open until the API is deployed again.
+- **Identity**: an inline policy the plan edits or deletes; the managed policies a role's state shows
+  it has; the role of an instance profile read as a data source, or given by a launch template; a role
+  under a path, named by its name; a permissions boundary, an inline denial, or a policy of the
+  configuration's own that denies, taken off a role the plan holds, to which a policy it does not hold
+  is attached; `AdministratorAccess`, `PowerUserAccess` and `IAMFullAccess` in the `aws-us-gov` and
+  `aws-cn` partitions; `AWSDenyAll`, which takes everything away. A trust or a bucket policy that lets
+  in one session of a role (`arn:aws:sts::111122223333:assumed-role/ROLE/SESSION`) is no longer read as
+  letting in nobody: who can take that session is not the plan's to say, so it can be listed.
+- **Buckets**: a policy, or ACL grants, from elsewhere that the bucket's state shows, whatever the plan
+  changes - Block Public Access taken off, or the bucket tagged as one to protect - and the bucket's
+  own `acl` and `grant` arguments.
+- **The plan as a whole**: what `-target` leaves out, and what a `removed` block takes out of the
+  state, is read as it is, not as gone; what a replacement leaves behind is not read in the resource's
+  place. A plan Terraform stopped making on an error is refused: the gate reports an error, and server
+  mode answers 400. A plan is judged in the account its own resources are in, by their ARNs or by their
+  provider, not in the one its policies name most, or the estate holds most of; where `aws-region` read
+  another account, the run is `unknown` and says so. Where a plan holds only what others are reached
+  through - a route, a rule of somebody else's group - and something of it is listed, the `unknown`
+  says what; and of one that holds nothing the gate places in the graph it says that, and no longer
+  that the report never reached the engine.
+- **With `aws-region`**: what the plan adds to, or takes away from, a security group, a route table, a
+  network ACL, a load balancer or an API the account holds counts for what the plan holds as well. A
+  plan that takes away what let the internet in - a rule, a route, a network ACL entry, a load
+  balancer's only listener, the only open route of an API the plan also deploys, or whose stage deploys
+  by itself - and gives more to what sat behind it is no longer blocked for it, nor, with or without
+  the account, where the group or the table still shows the rule or the route. One that takes away a
+  target, a target group or a listener rule, a rule that lets in another group, or one of several open
+  routes of an API still can be. A plan that names no account is read as one of the account read,
+  though an `estate` file given beside it is mostly about another. And what the plan uses in another
+  Region than the one read is judged as without a live read.
+- **With an `estate` file, or in server mode**: an asset the estate says is open is no longer read as
+  closed for what the plan holds of it, and one the estate does not hold is judged by the plan. What a
+  role may do is taken from the estate where it holds the role's policies, and not where it only names
+  the role, as a list of roles from Cloud Custodian does.
+- **Whatever the report**: a route the change opens between assets it does not describe - a role let
+  into an EKS cluster, both of them the estate's - blocks: it came back `unknown`, which
+  `allow-unknown` passes. And a run with a route in it that `max-critical` lets through names the
+  route, also where it is `unknown` for something else: it said that the change opened none.
+- **In local mode**: a plan that leads a load balancer to an instance or a function it does not hold
+  no longer ends in an error that asks for a missing scan. It is judged like the rest.
+- **In server mode**: the engine's graph can hold a link to an asset it does not hold itself, such as
+  one that only an event you posted names. Where the change makes such a link matter, a run that finds
+  no route is `unknown`, and says which link. And the command line refuses `-aws-region`, `-aws-role`,
+  `-estate` and `-reports`, which only local mode reads and which were ignored, as it already refused
+  `-base-reports`; the GitHub Action leaves them out, and warns.
+- **With `attribution: commit`, in local mode**: a route a plan opens by changing something already
+  there - a rule added to the group of a running instance - blocks; it came back `unknown`.
+
+A plan that passed can now block, or come back `unknown`. One that blocked can pass, or come back
+`unknown`, where the route went through something the plan leaves as it was, or does not hold.
+
+What to do:
+
+- Nothing, if `unknown` failing the build is what you want. Otherwise settle what the verdict lists:
+  `aws-region` settles most of it. Or set `allow-unknown`.
+- Collect an `estate` file again, and let the engine's AWS connector run once: one collected before
+  1.44.1 does not say of which roles it holds the policies, so what they may do stays `unknown`.
+- Take local mode's flags out of a command that runs in server mode.
+
+### The AWS connector: a feed read in part says so
+
+**Affects you if** the AWS connector, or the merge gate with `aws-region`, runs with a role narrower
+than `SecurityAudit`: one without `iam:ListInstanceProfiles`, the `ecs` or `elasticloadbalancing`
+reads, or `lambda:ListTags`.
+
+Where the connector could not read the instance profiles, the ECS services or the load balancers, it
+logged a warning at most and took the rest for all there was, so what an earlier read had found of
+them was retracted from the graph as if it were gone. Where it could not read a function's tags it
+said nothing, and a function a tag marks as one to protect was not marked. It still publishes the
+rest, and now reports the error: `GET /connectors` shows it in `lastError`, the run counts as `error`
+in `perspectivegraph_connector_runs_total`, for which the bundled Prometheus rules have an alert, and
+nothing that feed no longer lists is retracted until it is read in full. The merge gate with
+`aws-region` says it too: whatever the report - a plan, a scan, manifests - a run that finds no route
+is then `unknown`.
+
+An EKS cluster whose access entries cannot be read no longer costs what the others hold: the rest are
+read, and the failure is reported the same way. So is one to read EKS Pod Identity, but for a role
+that is not given the two permissions it takes, `eks:ListPodIdentityAssociations` and
+`eks:DescribePodIdentityAssociation`: `SecurityAudit` has them only since November 2026, so that stays
+a warning in the log.
+
+What to do: give the role the permission the error names; all are inside `SecurityAudit`.
+
+### The graph: more of what a load balancer or an API leads to
+
+**Affects you if** the AWS connector reads load balancers, API Gateway APIs or ECS services, or you
+send the engine the feeds that describe them.
+
+These led nowhere in the graph, or to the wrong place, and now lead to what they reach, so a route
+through one can appear:
+
+- a target group of type `ip` that names an instance by a private address other than its first; and,
+  where two VPCs use the same addresses, the instance of the target group's own;
+- an ECS service in `bridge` or `host` mode that a load balancer or a Cloud Map service leads to, which
+  was not in the graph;
+- an HTTP API's private integration with a Cloud Map service: it leads to the ECS services registered
+  there;
+- an API's integration that names a function through a stage variable: it leads to the one each stage
+  names.
+
+An ECS service that names no security group was read as reached by nothing. It is now read as in its
+VPC's default group, where ECS puts it.
+
+A container's addresses are not the instance's: what names another address of a Kubernetes node, or
+the interface of an ECS task, still leads to no instance.
+
+What to do: nothing.
+
+---
+
+## 1.44.0
+
+### Plain tables are the default, and Apache AGE is deprecated
+
+**Affects you if** you keep the graph in Apache AGE - every install from before 1.43.0, and
+one since whose PostgreSQL has the extension - or you start a new install.
+
+Plain PostgreSQL tables are the graph's default store, and Apache AGE is deprecated: it stays
+supported through 1.x, and 2.0.0 removes it ([ADR 0001](adr/0001-graph-storage.md)).
+`GRAPH_STORE` (Helm: `graph.store`) keeps its values and its default, `auto`, but `auto` now
+goes by where the install's graphs are rather than by whether the extension is installed. The
+backend logs what it picked and why, in the `graph core:` line at startup.
+
+- **An install whose graph is in AGE carries on there.** Nothing to do at the upgrade: no
+  tenant starts on an empty graph, and nothing stops. It says so, though: a warning at every
+  start, `perspectivegraph_graph_store_info{backend="apache-age"}` on `/metrics`, and the
+  shipped rule `PerspectiveGraphApacheAGEDeprecated`, at severity `info`
+  ([deploy/observability](../deploy/observability)).
+- **A new install keeps its graph in plain tables**, even where AGE is installed - the
+  bundled database and CloudNativePG included. Both still run the image with AGE, which a
+  graph kept there needs, and the bundled database's init script still makes an empty AGE
+  graph, which such an install leaves empty.
+- **So does an install whose AGE graphs hold no node yet.** With several replicas, upgrade
+  one like that while nothing is being ingested: until every replica runs 1.44.0, the older
+  ones write to AGE, and a backend that then finds graphs in both stores refuses to start.
+- **`auto` decides for the whole install, not tenant by tenant.** While AGE holds any
+  tenant's graph and the plain tables none, every tenant is on AGE, a new one included.
+- **Graphs in both stores stop the backend**, as a graph both held already did: set
+  `GRAPH_STORE=tables` to run on the plain tables, or `GRAPH_STORE=age` to run on AGE. The
+  message names the graphs each store holds.
+- **`ANALYZER_DB_PATHS` goes with AGE.** Unset it before you move: with the graph in plain
+  tables the backend refuses to start with it set, as before.
+
+Move before 2.0.0. With every replica stopped, copy the graphs, as
+[The graph in plain tables](#the-graph-in-plain-tables) describes:
+
+```bash
+perspectivegraph copy-graph -all -dry-run
+perspectivegraph copy-graph -all
+```
+
+With compose, run each as `docker compose --profile app run --rm backend copy-graph -all`,
+the dry run with `-dry-run` added. Then start the backend with `GRAPH_STORE=tables`, set by
+name: with the AGE graph and its copy both in the database, `auto` refuses to start. The
+warning and the alert stop once no replica keeps the graph in AGE, and the AGE graph stays
+as it was, the way back, until you drop it.
+
+### The merge gate: an Elastic IP on any of an instance's network interfaces
+
+**Affects you if** the gate reads Terraform plans with instances that have network interfaces
+besides the one AWS creates with them - attached by an `aws_network_interface_attachment` or by an
+`aws_network_interface`'s `attachment` block, or created apart and launched with the instance
+(`network_interface`, `primary_network_interface`) - or that bind an Elastic IP to a network
+interface (`aws_eip`'s `network_interface`, `aws_eip_association`'s `network_interface_id`),
+whether the plan describes the interface or not.
+
+The reader read only the interface AWS creates with an instance:
+
+- an Elastic IP bound to an interface attached to an instance was not reached through that
+  interface: it gave the instance no public address, or one reached through the groups of the
+  interface AWS creates with the instance, so a plan that opened a route through it could pass,
+  and one that opened none could block. The instance now has the address, reached through that
+  interface's subnet and security groups, as AWS reaches it;
+- an instance the plan launches with interfaces created apart from it names no security group of
+  its own - the provider refuses them beside such interfaces - so 1.43.3 and 1.43.4 listed its
+  groups in `incomplete`, and earlier releases read it as in no group, so that a route through it
+  went unseen. It is now judged by those interfaces' subnet and groups, read together as its own,
+  with the address an Elastic IP bound to one of them gives it; launched with interfaces in more
+  than one subnet, by their groups alone;
+- an Elastic IP bound to an interface the plan does not describe, and an instance the plan launches
+  with one, can be listed as outside the plan, with or without `aws-region`; and so can an
+  Elastic IP bound to an interface attached to an instance the plan does not manage, or forgets
+  with a `removed` block. An attachment the plan does not settle - written by `count.index` among
+  several, say - is listed in `incomplete` where it may attach the interface an Elastic IP is
+  bound to.
+
+A plan that passed can now block, or come back `unknown`; one that blocked, or came back
+`unknown`, can pass.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise describe the
+interface with an `aws_network_interface` data source read while planning, in the plan that
+manages the instance it is attached to; name the security groups of each interface
+the plan creates; and write each attachment's interface and instance, and each interface an
+instance is launched with, so that the plan says which they are, not by `count.index` or
+`each.key` among several; or set `allow-unknown`.
+
+### The merge gate: the security groups and IPv6 addresses of an instance's network interfaces
+
+**Affects you if** the gate reads Terraform plans that add a security group to a network interface
+with an `aws_network_interface_sg_attachment`, or change the groups of an interface an instance
+was launched with; that give an IPv6 address to a network interface attached to an instance -
+`ipv6_address_count`, `ipv6_addresses`, `ipv6_address_list`, `ipv6_prefixes` or
+`ipv6_prefix_count` on an `aws_network_interface`, or a subnet that gives one on creation
+(`assign_ipv6_address_on_creation`); or that read an interface's public address from an
+`aws_network_interface` data source.
+
+The reader read none of them:
+
+- a security group an `aws_network_interface_sg_attachment` adds to an instance's network
+  interface was not among the groups the instance is reached through, and a plan that opened a
+  route through it could pass. It now is, for the interface AWS creates with the instance and for
+  any other attached to it, reached from the internet and from other instances. An attachment the
+  plan does not settle - one that
+  names its interface by `count.index` among several instances, say - is listed in `incomplete`;
+  one that adds a group to an interface the plan does not describe, or to one attached to an
+  instance the plan does not manage, can be listed as outside the plan;
+- an IPv6 address of an interface attached to an instance gave the instance no address, and a plan
+  that opened a route through it could pass. The instance now has the address, reached through
+  that interface's subnet and security groups. An interface the plan creates asking for none has
+  the one its subnet gives on creation, as an instance does. An interface whose IPv6 settings are
+  known only after apply is listed in `incomplete`, and so is an attachment the plan does not
+  settle where it may attach an interface with an IPv6 address; one attached to an instance the
+  plan does not manage can be listed as outside the plan;
+- the public address an `aws_network_interface` data source shows of an interface attached to an
+  instance gave the instance no address; it now does, reached through that interface's subnet and
+  security groups, and one the plan attaches to an instance it does not manage can be listed as
+  outside the plan;
+- an instance the plan launches with interfaces created apart from it read as taking an IPv6
+  address from a subnet it does not name; it now has the addresses of those interfaces, and no
+  other;
+- the security groups and IPv6 addresses a plan gives the interface an instance in the account was
+  launched with were not read - the provider reads back on the instance what they were. They now
+  are, and groups known only after apply, or none, are listed in `incomplete`;
+- an interface the plan does not describe and attaches to an instance, one it manages or not, can
+  be listed as outside the plan, with or without `aws-region`: the addresses it gives the instance
+  are not in the plan. It can be listed again where the plan changes the rules of a security group
+  added to it, and an Elastic IP bound to it reaches the instance through the groups added to it.
+
+A plan that passed can now block, or come back `unknown`.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise describe the
+interface with an `aws_network_interface` data source read while planning, in the plan that
+manages the instance it is attached to, and write each attachment's interface and
+instance so that the plan says which they are, not by `count.index` or `each.key` among several;
+or set `allow-unknown`.
+
+### Network data: an instance's network interfaces with their security groups
+
+**Affects you if** you post cloudnet bundles whose instances list their `NetworkInterfaces` with
+their `Groups`, as `describe-instances` returns them. The AWS connector sends none, and is
+unchanged.
+
+An interface listed with its groups is now reached on its own: through its `SubnetId` and its
+groups, on its own addresses (`Association.PublicIp`, `Ipv6Addresses`), with its
+`PrivateIpAddress` saying they were read. Its groups are the instance's too, for reachability
+between instances. Before, its addresses were the instance's, reached through the instance's
+groups alone. An instance with an interface in groups of its own can now be exposed where it was
+not, or the other way round, and reach other instances, or be reached by them, through that
+interface's groups.
+
+---
+
+## 1.43.4
+
+### The merge gate: a list the provider plans as it was is known only after apply
+
+**Affects you if** the gate reads Terraform plans that change resources in place and write one
+of their lists - an instance's security groups, a security group's or network ACL's rules, a
+route table's routes, the subnets a network ACL covers, a role's managed policies, a load
+balancer's subnets or security groups - from a value known only after apply as a whole: a `for`
+expression over a list that is, `concat` with one, a conditional whose results differ in length,
+a data source read at apply. Or that write a VPC's default network ACL's entries in a `dynamic`
+block whose `for_each` is known only after apply.
+
+The AWS provider plans such a list, where the plan changes its resource in place, as the one the
+resource has, and does not mark it known only after apply. Terraform plans the resource again on
+apply, with the value known, and where the list would change it stops on that resource ("Provider
+produced inconsistent final plan"): the list changes when the apply is run again, from a new
+plan. The reader took the list as planned, and a plan that led to such a change could pass: one
+that put an administrator's instance in a group open to SSH, for one. Such a list is now read as
+one known only after apply: worked out from what it is written
+from where the reader can follow that, listed in `incomplete` where it cannot, and, for the
+subnets an ACL that lets nothing in covers, read as the fewest it could cover. A list on a
+resource where the plan changes nothing else keeps what it has, since Terraform does not apply
+the resource, and one on a resource the plan creates or replaces is planned as known only after
+apply already: both read as before. The first changes only with the next plan, which shows the
+change: a route through it passes only where that plan is not gated.
+
+The reader tells such a list by what it is written from, which it follows through the plan's
+resources, data sources, variables, module calls and outputs, and `for_each`. A local value is not
+in the plan: a list written from one is read as planned where the plan says each value its
+changes are built from is known - Terraform says which they are, from 1.2 on, in
+`relevant_attributes` - and as known only after apply otherwise.
+
+A default network ACL's entries written in a `dynamic` block were read as none, the ACL letting
+nothing in. They are listed in `incomplete` now.
+
+A plan that passed can now block, or come back `unknown`.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise write the list
+from values the plan knows - a data source that `depends_on` what the plan changes is read at
+apply - or set `allow-unknown`. A role's inline policies written in a `dynamic` block are still
+read as the plan holds them: the provider plans them, in place, as the ones the role has, and
+nothing in the plan tells them apart. Write them as `aws_iam_role_policy` resources, as the
+provider asks: `inline_policy` is deprecated.
+
+### The merge gate: an Elastic IP on an instance's network interface, and tags the provider adds on apply
+
+**Affects you if** the gate reads Terraform plans that bind an Elastic IP to an instance through
+its network interface - `aws_eip`'s `network_interface`, or `aws_eip_association`'s
+`network_interface_id` - or whose provider writes `default_tags` from anything but constants and
+the root module's variables: an attribute of a resource or a data source, a local value, a
+function such as `timestamp()`, or the variables of a module that configures its own provider.
+
+The reader missed both, and a plan that opened a route through one could pass:
+
+- an Elastic IP bound to the network interface AWS creates with an instance
+  (`primary_network_interface_id`) gave the instance no public address. It now gives it one, as
+  an Elastic IP bound to the instance does, whether the interface exists or is created on apply;
+  one bound to an interface the plan does not settle is listed in `incomplete`;
+- the tags a provider adds through `default_tags` written from a value it may know only on apply
+  were read as none where the resource's own tags were all known - a resource with no tags of its
+  own, for one. The provider adds them on apply, and the plan holds `tags_all` as known only after
+  apply: the tags are now listed in `incomplete`. Written from the root module's variables alone,
+  which Terraform knows while planning, they are read as before.
+
+Terraform writes a map with a reference in it as its references alone, without the constants
+beside them: a tag that marks a crown jewel, written as a constant in such a `default_tags`, is
+not in the plan, and cannot be read.
+
+A plan that passed can now block, or come back `unknown`.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise write a provider's
+`default_tags` from constants and the root module's variables alone - a tag whose value the plan
+creates can go on the resources themselves - or set `allow-unknown`.
+
+### Go 1.27.5 and NATS 2.15.4
+
+**Affects you if** you run the single-VM recipe (`make prod-init`), whose Caddy is compiled on
+your host, or deploy the Helm chart with its own NATS (`nats.enabled`, the default), whose image
+changes. The engine's images and binaries are built with Go 1.27.5 as well, and need only the
+usual upgrade.
+
+Go 1.27.4's standard library carries six advisories that Go 1.27.5 fixes, and `govulncheck`
+traces calls from the engine into each of them:
+
+- GO-2026-7037 (CVE-2026-97048): a `Content-Type` or `Content-Disposition` header with many
+  unused RFC 2231 continuation parameters makes media-type parsing allocate excessively, in
+  `net/http` form parsing, `httputil.ReverseProxy` and `mime/multipart`;
+- GO-2026-7039 (CVE-2026-97049): a small field or file name in a long `Content-Disposition` value
+  kept the whole header in memory, while only the name counted against `mime/multipart`'s limits;
+- GO-2026-7038 (CVE-2026-97050): `encoding/json` could build a large number of error values while
+  decoding a crafted input, at a cost out of proportion to its size;
+- GO-2026-7049 (CVE-2026-97053): a `net/http` client sending a plain HTTP request through an
+  `https://` proxy pooled the proxy's connection under the target's address, so a later HTTPS
+  request to that target went to the proxy, which could read it;
+- GO-2026-7051 (CVE-2026-97044): converting a long, invalid Unicode hostname to ASCII cost
+  excessive CPU, as DNS label lengths were not checked first;
+- GO-2026-7052 (CVE-2026-97047): a backend returning a very large number of trailers cost a
+  `ReverseProxy` excessive CPU, in the server's trailer deduplication.
+
+The single-VM recipe's Caddy is compiled with the same Go, and two of its dependencies change
+for advisories `govulncheck` also traces calls to; two dozen others move with them:
+
+- `golang.org/x/net` goes to v0.64.0, which fixes GO-2026-7051 in its own copy of the IDNA code;
+- `go-jose` v3 leaves the build. Caddy reached it through smallstep's PKI libraries, and no v3
+  release fixes four advisories against it: a crafted RSA key in a JWK costs excessive CPU
+  (GO-2026-6810), deeply nested JSON exhausts the stack (GO-2026-6812, GO-2026-6813), and
+  decrypting untrusted input with one of the AES-CBC-HMAC algorithms can panic (GO-2026-6811,
+  GO-2026-6813). Two days after 2.11.9, Caddy's main branch moved to smallstep versions built on
+  `go-jose` v4, changing no code, only its `go.mod` and `go.sum`; the recipe takes the same
+  versions under Caddy 2.11.9.
+
+The chart deploys upstream's NATS image, pinned by digest: the `nats-server` in
+`nats:2.15.3-scratch` is built with Go 1.27.4, the one in `nats:2.15.4-scratch` with Go 1.27.5.
+The bus inside the engine, which compose and the single VM run, moves to nats-server 2.15.4 as
+well, compiled into the engine with Go 1.27.5. The authorization fixes 2.15.4 also carries, in
+subscription permissions and operator-mode JWTs, concern features that bus does not use: it
+listens on no port and has no users.
+
+What to do: upgrade as usual.
+
+On the chart, `helm upgrade` restarts NATS on the new image; with `nats.persistence` on, as by
+default, its streams stay on its volume. A `nats.image` you set yourself, a mirror say, is kept:
+move it to `nats:2.15.4-scratch@sha256:0991889c3f87631b510ecdf0cd0a93cc119bd4107c07f992419a1bd9349c6f7f`.
+`helm upgrade --reuse-values` keeps the old chart's image as well: pass your values files again,
+or use `--reset-then-reuse-values` (Helm 3.14 and later). A NATS of your own
+(`nats.enabled: false`, as `values-ha.yaml` sets) is yours to update; nats-server 2.15.4 and
+2.14.11 are built with Go 1.27.5. To see what the chart's NATS runs:
+
+```bash
+kubectl get pods -l app.kubernetes.io/component=nats -o jsonpath='{.items[*].spec.containers[*].image}'
+```
+
+It names `nats:2.15.4-scratch` once NATS has restarted.
+
+On the single VM, upgrade as [the recipe describes](manual/single-vm.md#upgrade): `make prod-init`
+rebuilds Caddy's image, and `docker compose up -d` on its own keeps the old one running. To see
+what the running Caddy was built with:
+
+```bash
+docker compose exec caddy caddy build-info | grep -E '^go[[:space:]]|go-jose'
+```
+
+Once the upgrade is done, the lines name `go1.27.5` and `go-jose/v4` alone.
+
+---
+
+## 1.43.3
+
+### The merge gate: what AWS and the provider add on apply is read
+
+**Affects you if** the gate reads Terraform plans that launch EC2 instances with no security
+group or in subnets that give IPv6 addresses on creation, tag resources through the provider's
+`default_tags`, set an S3 bucket ACL through `access_control_policy` or as
+`authenticated-read`, or map a load balancer that exists to its subnets in a `dynamic`
+`subnet_mapping` block.
+
+The reader missed each of these, and a plan that opened a route through one could pass:
+
+- an instance launched in no security group was read as in none, open to nothing. AWS puts it
+  in its VPC's default group, which the plan does not describe: its groups are now listed in
+  `incomplete`;
+- an instance launched in a subnet with `assign_ipv6_address_on_creation` was read as having no
+  IPv6 address, and a group open to `::/0` reached nothing. AWS gives it one, and it now has
+  one - as has one launched in a subnet whose setting is known only after apply, or that the
+  plan does not describe;
+- a tag the provider adds through `default_tags` was not read, so a resource tagged a crown
+  jewel only there was not one. The plan holds it in `tags_all`, which is now read. Where
+  `tags_all` is known only after apply and the provider writes `default_tags` other than as a
+  constant, the tags are listed in `incomplete`, unless the resource's own tags are all known;
+- the grants of an `aws_s3_bucket_acl`'s `access_control_policy` were not read, nor the canned
+  `authenticated-read`: a bucket opened to everyone, or to any AWS account, through them was not
+  public. Both are read now, and grants written in a `dynamic` block whose `for_each` is known
+  only after apply are listed in `incomplete`;
+- a load balancer the plan changes in place, its `subnet_mapping` written in a `dynamic` block
+  whose `for_each` is known only after apply, was read in the subnets it had. The provider plans
+  that mapping as the one the load balancer has, and marks only the `subnets` it derives from it
+  as known only after apply. Terraform refuses to apply such a plan where the mapping changes
+  ("Provider produced inconsistent final plan"), so the route opens only when a new plan, one the
+  gate has not read, is applied. Its subnets are now listed in `incomplete`.
+
+A plan that passed can now block, or come back `unknown`.
+
+What to do: nothing, if `unknown` failing the build is what you want. Otherwise name an
+instance's groups in `vpc_security_group_ids`, write a load balancer's mapping from a `for_each`
+the plan knows, or set `allow-unknown`.
+
+---
+
+## 1.43.2
+
+### GraphQL: a query is read one way, and held to one budget
+
+**Affects you if** a client sends GraphQL queries other than as a POST with a JSON body and
+`Content-Type: application/json`, or as a GET with the query in the URL: as an
+`application/graphql` body, as a form, as JSON sent as `text/plain` or with no content type,
+or in the URL of a POST.
+
+The GraphQL handler, graphql-go/handler, ran a query sent any of those ways, but the guard that
+refuses one too deep, too costly or asking for the schema read the JSON body alone. A query sent
+the other ways ran unmeasured, whatever its cost, and with `GRAPHQL_INTROSPECTION` off the
+schema could still be read. The handler is gone: the API reads the request itself, once, and
+the guard and the executor both take the query from that one reading. It reads what the
+GraphQL-over-HTTP specification asks a server to read - a GET with `query`, `variables` and
+`operationName` in the URL, each at most once, and a POST whose body is a JSON object sent as
+`application/json` - and refuses the rest before reading it:
+
+| Request | Answer |
+|---|---|
+| A body sent as `application/graphql`, as a form, as `text/plain`, with no content type, or as JSON in a charset other than UTF-8 | 415 |
+| A POST that also has `query` in its URL, a GET naming a parameter twice, a request without a query, a body that is not one JSON object, `variables` that are not an object | 400 |
+| A method other than GET and POST | 405, with `Allow: GET, POST` |
+| A query string longer than the 256 KiB a body may carry | 414 |
+
+A query within budget comes back as before: 200, the same JSON, `errors` in the body.
+`variables` may still be a string holding a JSON object, as the handler took it.
+
+The GraphiQL playground, served while the API is open, loads GraphiQL 4.1.2 and React 18.3.1
+from jsDelivr at pinned versions, each file checked by the browser against its hash
+(Subresource Integrity), under a Content-Security-Policy that lets the page run those files
+alone; the handler's page loaded GraphiQL 0.11.11 and React 15.4.2 with no check. A link's
+`query` and `variables` open in the editor - in a tab of their own, beside the tabs the browser
+has saved - and are run from it, not by the server as the page loads.
+
+The dashboard's "GraphQL playground" link opens that page through the dashboard's nginx, which
+added its own Content-Security-Policy to `/graphql` as to every page it serves. A browser
+enforces every policy it gets, and the dashboard's refused the playground's files: the page
+stayed at "Loading GraphiQL...", as the handler's page, whose files came from the CDN too, did
+before it. The dashboard's nginx - the image's and the chart's - now adds no policy there:
+`/graphql` keeps `X-Content-Type-Options` and `X-Frame-Options`, and the page runs under the
+API's policy alone.
+
+What to do: if a client of yours sends its queries one of the refused ways, send them as JSON
+with `Content-Type: application/json` - `curl` needs `-H 'Content-Type: application/json'`
+beside `-d`. The dashboard, the CLI, the GitHub Action, the MCP server and the Postman
+collection send JSON already. A proxy of yours that adds a Content-Security-Policy to every
+path does to the playground what the dashboard's did: leave `/graphql` out of it.
+
+### The audit log on file names the records it could not write
+
+**Affects you if** the audit log is a file (`AUDIT_LOG_PATH`) - not the database.
+
+A write that failed - a full disk, an I/O error - lost its record without a word, and could
+leave half a line behind it: the chain then ended there, every later record was refused, and
+the log stayed broken until it was repaired by hand. A record whose detail could not be stored
+was lost too. Now a failed write is cut back from the file, so the chain stays whole; the next
+record that is written is preceded by one of action `audit.gap`, with `records_lost` and
+`first_lost_at`, so that the chain itself says what it is missing; and a record whose detail
+cannot be stored keeps its place with the detail replaced. Each lost or replaced record counts
+in `perspectivegraph_audit_write_failures_total{backend,outcome}`, for the file and the
+database alike, and `deploy/observability/prometheus-alerts.yaml` has an alert on it.
+
+What to do: if you load the alerts from `deploy/observability/`, load them again to get
+`PerspectiveGraphAuditWriteFailures`, and treat it as an incident:
+[OPERATIONS.md](OPERATIONS.md#when-the-log-cannot-write).
+
+### The merge gate: more values known only after apply are unknown, not clean
+
+**Affects you if** the gate reads Terraform plans in which a value it needs is known only
+after apply and written from references - a route table's `route`, an ECS service's
+`network_configuration`, `load_balancer` or `assign_public_ip`, a listener's `default_action`,
+a target group's `target_type`, an S3 bucket's canned `acl`, an API Gateway method's or
+integration's `http_method`, an integration's type or a stage's name - or in which a name
+written as a literal - the instance profile of an instance, the role of a profile or an
+attachment, the function a URL, a permission, an integration or a target names - matches none
+of the plan's resources while one of that type has its name known only after apply.
+
+The reader took each such value as absent - a route table with no routes, a service with no
+network of its own, a listener with no action - or the literal as naming a resource outside the
+plan, and a route through it went unseen: a plan that opened one could pass. A test now makes
+each value of the gate's test plans unknown in turn, and found these. Each is now listed in
+`incomplete`, and a run that finds no route through the rest of the plan is `unknown` (exit 2)
+instead of `pass`. An instance whose `associate_public_ip_address`, or whose subnet's
+`map_public_ip_on_launch`, is known only after apply is judged by its security groups alone, as
+one in a subnet the plan does not describe: a plan that passed can now block.
+
+The same held of what a `dynamic` block writes, which the plan's configuration leaves out with
+what it is written from. A field of one known only after apply - the gateway of a route, the
+addresses of a security group's ingress rule or of a network ACL's entry, the security groups
+and subnets of an ECS service, the target groups a listener weighs - was taken for one the
+provider leaves empty; a listener's actions, or an ECS service's network or load balancers,
+known only after apply whole, for none. Each is now listed in `incomplete` too. What the plan
+cannot tell apart stays as it was: a route table's routes, a security group's or network ACL's
+rules, or a role's inline policies, written in a `dynamic` block whose `for_each` is known only
+after apply, look in the plan like the ones AWS fills in otherwise, and are read as none.
+
+What to do: nothing, if `unknown` failing the build is what you want. A plan that now comes back
+`unknown` names the values it could not settle: create what they refer to in an earlier plan,
+or set `allow-unknown`.
+
+### The merge gate: a role's inline policies are read wherever they come from
+
+**Affects you if** the gate reads plans with IAM roles whose `inline_policy` is written in a
+`dynamic` block, or that hold inline policies their configuration does not write.
+
+The reader read a role's inline policies only where the plan's configuration showed the
+`inline_policy` block, and the plan leaves a `dynamic` block out: a role given an administrator
+policy that way was read as holding none, and a plan that opened a route through it could pass.
+The inline policies a role holds without its configuration writing them - put on it by
+`aws_iam_role_policy` or by hand, which the attribute reflects - went unread as well. Every
+inline policy the plan holds a role to is now read; an empty block, `inline_policy {}`, holds
+none.
+
+What to do: nothing. A plan that passed can now block, on a route through such a role.
+
+### The merge gate: every value the reader takes says whether the plan settles it
+
+**Affects you if** the gate reads Terraform plans in which values are known only after apply.
+
+The two sections above were found one value at a time. The reader now takes every value of a
+plan through a read that says whether the plan settles it, and a test fails the build when a
+reader takes a value any other way, or drops what a read says with no comment saying why that
+is safe. Held to that, the reader showed more values it still took as absent when they were
+known only after apply. Each is now listed in `incomplete`, and a run that finds no route
+through the rest of the plan is `unknown` instead of `pass`:
+
+- a security group rule's `type` or `self`;
+- a tag that can mark a crown jewel - `crown-jewel`, `classification`, `data-classification`,
+  `data`, `sensitivity` - or the whole `tags`, on an instance, a role, a Lambda function or an
+  S3 bucket;
+- an instance's `ipv6_address_count` or `ipv6_addresses`;
+- a target group's `protocol` or `port`, and the `port` of a target registered in it;
+- a load balancer's `subnet_mapping`, and the target groups a listener's weighted forward
+  lists;
+- an `aws_network_acl_rule` that lets traffic in, in any field, or whose `egress` is known only
+  after apply;
+- the API of an `aws_api_gateway_rest_api_policy`, the path of a REST resource whose parent or
+  part is known only after apply, and an HTTP API integration's `connection_type`;
+- a Lambda function URL's `authorization_type`, and a Lambda permission's `action`;
+- the `namespace` or `service_account` of an EKS pod identity association, and the policy of an
+  access policy association;
+- a policy document - a trust policy, an inline or attached policy - written from references
+  that lead to more than one value.
+
+A value known only after apply that the configuration writes from no reference - a function
+such as `uuid()` or `timestamp()`, or a constant the provider changes - was taken as one the
+provider fills in, and is now the configuration's: unsettled. Where an unknown value can be
+read as the most it could be, it is, and a plan that passed can now block: a load balancer's
+`ip_address_type` reads as `dualstack`, a listener's `protocol` as every transport, and an
+account-wide S3 Block Public Access whose `account_id` is known only after apply is no longer
+taken for the plan's own account.
+
+What the gate does not decide by stays out of `incomplete` when it is known only after apply:
+names, route keys, statement ids, and tags that cannot mark a crown jewel, such as `Name`.
+
+What to do: as for the first of these sections - nothing, if `unknown` failing the build is
+what you want; otherwise create what the listed values refer to in an earlier plan, or set
+`allow-unknown`.
+
+### `ATTACKER_PROFILE_PRIORS`: what is not used is said
+
+**Affects you if** you set `ATTACKER_PROFILE_PRIORS`.
+
+An entry the engine could not use - `apt=0.3`, an unknown profile, a negative prior - was
+dropped without a word, so a typo left the defaults in force. A prior of `NaN` or `Inf` was not
+dropped at all: it made every prior, and every path's mixture score, `NaN`. Each entry not used
+is now named in a warning at startup, `NaN` and `Inf` among them, and the priors in force are
+logged.
+
+What to do: look for `ATTACKER_PROFILE_PRIORS: entry ignored` in the log after the upgrade.
+
+---
+
+## 1.43.1
+
+### The merge gate: a reference to one of several new instances is unknown, not clean
+
+**Affects you if** the gate reads Terraform plans that create several instances of a resource
+and refer to them by `count.index` or `each.key` - a rule that lets in
+`aws_security_group.app[count.index].id`, a route table association of
+`aws_subnet.public[count.index].id`, as a configuration that creates a subnet per zone usually
+writes it.
+
+Terraform writes such a reference as the whole resource, without the index, so the plan reader
+can tell it names one of the instances but not which. It used to drop what it could not narrow
+to one - the group a rule lets in, the subnet an association covers, the integration a route
+calls, among about thirty such values - and a route through it went unseen: a plan that opened
+the way to an administrator role could pass. Each such value is now listed in `incomplete`, and
+a run that finds no route through the rest of the plan is `unknown` (exit 2) instead of `pass`.
+A run that finds a route blocks as before.
+
+The same goes for a list that restricts, when it is known only after apply: the subnets a
+network ACL covers, the managed policies of a role, the roles or users an
+`aws_iam_policy_attachment` attaches to. Unless the configuration names its members one at a
+time - `[aws_subnet.a.id, aws_subnet.b.id]` - its references can stand for more members than
+it will hold, and the reader applied the ACL or the policy to all of them. Where that can close
+a route - an ACL that does not let the whole internet in on every port, a policy with a `Deny` -
+the list is now listed in `incomplete` too.
+
+What to do: nothing, if `unknown` failing the build is what you want. A plan that now comes
+back `unknown` names the resources it could not settle: create the instances referred to in an
+earlier plan, so that their identifiers are known, or set `allow-unknown` to let it through.
+
+### The merge gate: a reference to the only new instance reads what the field holds
+
+**Affects you if** the gate reads Terraform plans that create one instance of a resource with
+`count` or `for_each` and refer to it by `count.index` or `each.key` - a function's `role` of
+`aws_iam_role.app[count.index].arn`, an API Gateway integration's `uri` of a function's
+`invoke_arn`.
+
+Terraform writes such a reference without its attribute, and the reader took the resource's
+`id`. That is not what some fields hold: a function's role is the role's ARN, an integration's
+`uri` the function's invoke ARN, a route added through a VPC goes into its main route table. The
+value then named nothing in the plan, and a route through it went unseen. The reader now takes
+the attribute the field holds, and finds the route: a plan that passed can now block.
+
+What to do: nothing. A plan that now blocks names the route it opens.
+
+### The merge gate: a list read only in part is unknown, not clean
+
+**Affects you if** the gate reads Terraform plans in which a list known only after apply - the
+security groups of an instance, the groups or subnets of a load balancer or an ECS service, the
+groups a rule lets in - is built in part from a reference the reader cannot follow to what it
+will hold.
+
+The reader follows each reference in such a list to the members it stands for. Where one could
+not be followed, it kept the members it had found and read the list as complete: a member it
+did not see, and a route through it, went unseen. Such a list is now listed in `incomplete`, and
+a run that finds no route through the rest of the plan is `unknown` (exit 2) instead of `pass`.
+The lists that restrict - the subnets a network ACL covers, a role's managed policies, the roles
+or users a policy attachment attaches to - are listed when they can hold more than the reader
+found, too: they can take in a subnet the ACL opens, a policy that grants, or a role the policy
+is attached to. So is a list built from a sensitive variable or output: the reader never reads
+one, so that its value goes neither into the graph nor into a note.
+
+What to do: nothing, if `unknown` failing the build is what you want. A plan that now comes
+back `unknown` names the resources whose lists it could not settle: create what they refer to
+in an earlier plan, so that the list is known when the plan is made, or set `allow-unknown`.
+
+### The merge gate: a list's members are read from variables and module constants
+
+**Affects you if** the gate reads Terraform plans in which a list known only after apply also
+takes members from a variable, or from a constant a module is called with or returns; or in
+which an instance names its security groups by a `name` generated from `name_prefix`.
+
+The reader did not read members from those: the list came out short, and a route through such a
+member went unseen. It now reads the plan's variables, as Terraform records them, and what a
+module is called with, defaults to or returns where it is a constant, and finds a group named by
+`name` by the name it will have, written or generated. A plan that passed can now block.
+
+What to do: nothing. A plan that now blocks names the route it opens.
+
+## 1.43.0
+
+### GraphQL: the graph view returns 10,000 nodes at most unless asked for a page
+
+**Affects you if** a script or an integration reads `graph` without `limit` on an estate of
+more than 10,000 nodes. The dashboard is not affected: it asks for the route it shows and
+the nodes around it (`graph(around:)`).
+
+`graph` with no `limit`, or a `limit` above 10,000, now returns the first 10,000 nodes by
+id and the edges between them. It used to return the whole graph, and on a large estate
+that one answer was the largest thing the API built - a request any viewer could send.
+The new `total` field says how many nodes the scope holds, so a client can tell a whole
+graph from a first page. Nodes now come back ordered by id at any size.
+
+What to do: read `total`, and when it is larger than what came back, page with
+`limit`/`offset` (`offset: 10000`, then `20000`, …).
+
+### Helm: the production profile requests half a core
+
+**Affects you if** you install with `values-production.yaml` on nodes with less than half
+a core to spare. The backend's CPU request rose from `250m` to `500m`: the sizing it comes
+from (the 10k-node row of [SCALE.md](SCALE.md#sizing-the-backend)) counted pathfinding
+alone, and the risk simulation an analyzer pass also runs is nine tenths of the pass. A
+10k-node pass is about ten seconds of CPU, which 250m stretched past the 30 s interval on
+a busy node. To keep the old request, set `backend.resources.requests.cpu=250m`.
+
+### The bus has a second consumer, for the reports a merge gate waits on
+
+**Affects you if** you run more than one backend replica, manage the JetStream stream or
+its consumers yourself, or watch consumer lag.
+
+An ingest that names a commit (`?sha=`) - the scan a CI job's merge gate is waiting on -
+is now published on its own lane, `<base>.gate.<source>`, and drained by a second durable
+consumer, `normalizer-gate`. The `normalizer` consumer narrows from `<base>.>` to
+`<base>.*`, which is every subject an earlier release published to. Both are set up on
+start, on the stream that is already there; nothing to configure. Before, a gate's scan
+waited behind whatever was queued ahead of it - a connector resyncing a large account is
+thousands of messages - and the gate could give up and answer UNKNOWN.
+
+- Add `normalizer-gate` wherever you watch `normalizer`'s pending and redelivered counts.
+- During a rolling upgrade, a replica of the earlier release that restarts puts
+  `normalizer` back on `<base>.>`, and a gate's report is then handled by both consumers.
+  That writes it twice and changes nothing - a write is an upsert, and the batch
+  bookkeeping records each message once - and the next upgraded replica to start narrows
+  it again.
+- **Rolling back:** the earlier release puts `normalizer` back on the whole stream and
+  never reads the gate lane. Let `nats consumer info <NATS_STREAM> normalizer-gate` show
+  nothing pending, then delete it with `nats consumer rm <NATS_STREAM> normalizer-gate`,
+  or a gate report left on it is kept until `NATS_MAX_AGE` and never written. Under
+  `GOVERNANCE_BACKEND=postgres`, a rollback also needs the database backup taken before
+  the upgrade (next section).
+
+### The merge gate's impact ledger is kept in the database
+
+**Affects you if** `GOVERNANCE_BACKEND=postgres`.
+
+What each commit found when it arrived - the ledger the commit status and the merge gate
+read to tell the routes a change opened from those already there - is now saved by the
+leader after each pass that changed it, in a new table, `impact_ledger`, and loaded by
+every replica when it starts. A restart or a deploy used to lose it, and every commit
+already in the graph was then judged by the per-commit rule, which counts every route
+through it. The table is created on the first start, as the other stores' are; the first
+start has nothing saved, so that start is the last one judged that way. With the file
+backend the ledger stays in memory, as before.
+
+The schema migration makes the database newer than earlier releases understand, so they
+refuse to start against it: to roll back, restore the backup taken before the upgrade.
+
+### Replicas share the analysis out by tenant
+
+**Affects you if** you run more than one backend replica with `GOVERNANCE_BACKEND=postgres`,
+alert on `perspectivegraph_analyzer_passes_total`, or sum the analyzer's per-tenant gauges
+over the replicas.
+
+Each tenant is now analysed by one replica at a time, the holder of its lease - a
+PostgreSQL advisory lock per tenant, like the leader election's - and the replicas share the
+tenants out between them. The holder publishes each pass in a new table, `analysis_passes`,
+and the other replicas serve it from there within two seconds instead of computing it again.
+The holder also takes over the tenant's side effects from the leader: commit statuses and
+PR comments, drift alerts, the posture history, the pruning. It runs the tenant's KEV
+holdout too, which every replica used to run, each reading every graph whole once a day. The
+leader keeps the connectors and the audit retention. A replica that starts serves the passes already published at once,
+where it used to serve nothing until its first pass. Nothing to configure: it is on whenever
+the store is Apache AGE and the governance backend is PostgreSQL ([SCALE.md](SCALE.md#scaling-out-replicas)).
+
+- **The stalled-analyzer alert.** A replica holding no tenant computes no pass, and on a steady
+  graph the holder computes one an hour, so `rate(perspectivegraph_analyzer_passes_total[15m])
+  == 0` fires on a healthy deployment. The shipped rule in
+  `deploy/observability/prometheus-alerts.yaml` now reads
+  `sum by (tenant) (rate(perspectivegraph_analyzer_checks_total[15m])) == 0`: the ticks at which
+  the holder found the tenant current. Copy it if you keep your own rules.
+- **Per-tenant gauges come from the holder only.** `perspectivegraph_analyzer_critical_paths`,
+  `_graph_nodes`, `_graph_edges` and `perspectivegraph_graph_pending_edges` are exported by the
+  replica holding the tenant, so a sum over the replicas counts each tenant once; it used to
+  count it once per replica. `perspectivegraph_analyzer_tenants` is new: how many tenants a
+  replica holds, 0 on one standing by.
+- **During the rolling upgrade**, the replicas of the earlier release still analyse every
+  tenant, and their leader still acts on every tenant, while an upgraded replica acts on the
+  tenants it holds: until the last old replica is gone, a commit status or a drift alert can
+  be posted twice, and the posture history can see a path close and reopen once. Nothing to
+  clean up afterwards.
+- **A PgBouncer in transaction mode** in front of the database never worked with the leader
+  election and does not with the leases: the backend needs session mode.
+
+The schema migration makes the database newer than earlier releases understand, so they
+refuse to start against it: to roll back, restore the backup taken before the upgrade.
+
+### The audit log is a chain per tenant, and a repeated read is one record
+
+**Affects you if** the audit log is in PostgreSQL (`GOVERNANCE_BACKEND=postgres`) and you
+read its tables or the `audit.prune` records yourself, or you count audit records - one per
+request, or one per view of the attack map - on either backend.
+
+Each tenant's records now form a hash chain of their own, in a new table, `audit_chain`, and
+what belongs to no tenant - a denied credential, an alert, the retention - forms the
+system's. An append locks its own chain, so one tenant's audit writes no longer wait for
+every other tenant's. `audit_log` stays as it is: the replicas of the earlier release append
+to it until the rolling upgrade is done, then nothing does, and it is verified and pruned
+with the rest as the legacy chain.
+
+- **Anchors.** Every hour the leader records in the system chain where every other chain
+  ends (`audit.anchor`), so a chain cut short or deleted whole no longer verifies, and logs
+  the anchor's sequence and hash (`audit: chain heads anchored`). Ship that log line off the
+  machine: it is what a rewrite of the database itself cannot follow.
+- **`verify-audit -postgres`** reports chain by chain; `-tenant NAME` verifies one tenant's
+  chain, with the system chain that anchors it.
+- **Retention** prunes every chain, the legacy one included, and records it once, in the
+  system chain: `audit.prune`'s fields are `removed`, `cutoff`, `chains` (`tenant`,
+  `removed`, `through_seq` for each chain it pruned) and `legacy`. The top-level
+  `through_seq` is gone.
+- **An unknown tenant.** An ingest naming a tenant no one configured is denied in the
+  system chain, the name it claimed in the record's fields (`tenant`); it used to be the
+  record's tenant, and in a chain per tenant every made-up name would have opened a chain.
+- **Repeated reads**, on both backends. The first `api`, `view.attack_paths` or `view.graph`
+  record of a kind - one principal, one action, the same fields - is written at once, as
+  before; the same read made again within `AUDIT_READS_WINDOW` (a minute by default) is
+  counted, and the window ends with one record carrying the read's fields plus `repeats`,
+  `first` and `last`. A dashboard polling every five seconds wrote twelve `api` records a
+  minute per user; it now writes one. A read whose result changed is another kind, recorded at
+  once, and writes, exports, denials and ingests are still one record each. A crash loses
+  the repeats not yet written, never a first read. `AUDIT_READS_WINDOW=0` records every
+  read again.
+
+As for `analysis_passes`, rolling back means restoring the backup taken before the upgrade.
+
+### Apache AGE is written without Cypher's SET
+
+**Affects you if** the backend's database role does not own the graph's tables, or you
+read AGE's tables or the `last_seen` property yourself.
+
+Writes go into AGE's label tables with set-based SQL now, every row found through an
+index, and an element written again unchanged is not rewritten
+([SCALE.md](SCALE.md#as-the-graph-grows) has the numbers: the cost per edge no longer grows
+as the graph fills). Three things follow:
+
+- **A label table or index the backend cannot create fails the write.** It used to log a
+  warning and write by scanning the table; the event is now retried and then dead-lettered,
+  as any failed write is. A role that created its graph, or was handed it with its tables as
+  [OPERATIONS §3](OPERATIONS.md#what-the-engine-needs-of-it) says, can always create them.
+- **`last_seen` moves less often.** An element observed again unchanged keeps its stored
+  `last_seen` until that is a quarter of `GRAPH_TTL` old, an hour at most (an hour with no
+  TTL). Pruning is unaffected - a TTL removes what has not been seen for the whole TTL -
+  but a query of your own that reads `last_seen` sees it up to that much behind.
+- **Each graph gets a one-row table, `_pg_version`**, created on the first write: the
+  graph's version, which every replica reads to tell whether to analyse again. The API's
+  new `status { fingerprint }` is that version.
+
+### The graph in plain tables
+
+**Affects you if** your PostgreSQL has no Apache AGE, or you mean to move the graph off it.
+
+The graph can be kept in plain PostgreSQL tables instead of Apache AGE
+([ADR 0001](adr/0001-graph-storage.md)). `GRAPH_STORE` (Helm: `graph.store`) picks the
+store: `age`, `tables`, or `auto`, the default - AGE where the extension is installed, plain
+tables where it is not.
+
+- **An install with AGE carries on as it was.** A database that holds a graph in AGE has
+  the extension, so `auto` keeps the graph there. Nothing to do.
+- **A PostgreSQL without AGE holds the graph now** - RDS, Aurora, Cloud SQL, AlloyDB. The
+  backend used to fall back to an in-memory graph there, or refuse to start in production;
+  it keeps the graph in plain tables instead, a schema per tenant named
+  `tables_<AGE_GRAPH_NAME>`, which its role needs `CREATE` on the database to make
+  ([OPERATIONS §3](OPERATIONS.md#what-the-engine-needs-of-it)).
+- **`ANALYZER_DB_PATHS` is AGE's alone.** With the graph in plain tables the backend
+  refuses to start with it set.
+- **A graph is never opened empty while the other store holds it.** The backend refuses to
+  start a tenant on plain tables while AGE holds its graph and the tables do not, and the
+  other way round. Under `auto` it refuses a graph both hold, too, and asks which is meant.
+
+To move a graph from AGE to plain tables, with every replica of the backend stopped - one
+still writing to AGE after the copy writes where the engine will no longer read:
+
+```bash
+perspectivegraph copy-graph -all -dry-run
+perspectivegraph copy-graph -all
+```
+
+Then set `GRAPH_STORE=tables` and start the backend. `copy-graph` reads the database and
+`AGE_GRAPH_NAME` from the environment, as the server does; with compose, run it as
+`docker compose --profile app run --rm backend copy-graph -all`. On Kubernetes, scale the
+backend to 0 and run it from wherever reaches the database with the backend's settings: a
+pod from the backend's image, or the release's binary over `kubectl port-forward`.
+
+Each graph is read whole under its write lock, copied into an empty schema in one
+transaction, and compared with what was read before the transaction commits; AGE is not
+written. A node AGE kept under two labels becomes one node with the newer label, and the
+run says how many it merged. `-dry-run` does all of it and keeps nothing; `-tenant NAME`
+copies one tenant's graph.
+
+The AGE graph stays as it was: it is the way back. Set `GRAPH_STORE=age` and the backend
+runs on it again, as it was at the copy; what was written since comes back as the
+connectors run. To copy again after going back, drop the tables' schema first
+(`DROP SCHEMA tables_<graph> CASCADE`): a copy goes into an empty schema only. Once you
+need no way back, `SELECT ag_catalog.drop_graph('<graph>', true)` frees the space.
+
+### Docker Compose: the credentials are in docker-compose.vm.yml, and prod.yml is gone
+
+**Affects you if** you run the single-VM recipe, or a compose stack of your own with
+`docker-compose.secrets.yml` or `docker-compose.prod.yml`.
+
+Seven compose files are five. `docker-compose.secrets.yml`, which mounted the credentials as
+files, is part of [`docker-compose.vm.yml`](../docker-compose.vm.yml) now: the single-VM
+stack resolves to exactly the configuration it did. `docker-compose.prod.yml`, which mounted
+one directory, is gone.
+
+- **Single VM.** Upgrade through `make prod-init`, as always: it takes
+  `docker-compose.secrets.yml` out of the `COMPOSE_FILE` line of your `.env`. Run
+  `docker compose` before it and Compose stops on the missing file.
+- **A stack of your own.** Drop the two files from your `-f` flags or `COMPOSE_FILE`. What
+  they mounted goes in a `docker-compose.override.yml` beside `docker-compose.yml`. Compose
+  reads it on its own only when no `-f` flag and no `COMPOSE_FILE` name the files; otherwise
+  name it with them.
+  [OPERATIONS](OPERATIONS.md#keeping-secrets-out-of-the-environment) has the credentials,
+  and the hand-assembled recipe in [§2](OPERATIONS.md#2-secure-configuration-reference) the
+  TLS certificate.
+
+### Docker Compose: the bus runs inside the backend, and the NATS container is gone
+
+**Affects you if** you run the stack with Docker Compose: the demo, `make up-full`, the
+single-VM recipe, or your own `.env` on `docker-compose.yml`. The Helm chart keeps its NATS
+and is not affected.
+
+The backend runs the event bus inside its own process, with its stream on the backend's
+volume (`NATS_EMBEDDED_DIR`, in the
+[configuration reference](manual/configuration.md#event-bus-nats-jetstream)). The `nats` and
+`nats-ready` services are gone from `docker-compose.yml`, and ports 4222 and 8222 with them.
+The single-VM recipe loses its NATS password, and `deploy/nats/nats.conf` is removed.
+
+- **Single VM.** `make prod-init`, the upgrade, removes the old `perspective-nats`
+  container. `secrets/nats_password` and `secrets/nats_auth.conf` are no longer read:
+  delete them. The old stream's volume stays until you remove it -
+  `docker volume ls` names it, `<project>_perspective-natsdata`.
+- **Your own `.env`.** Unset or empty, `NATS_URL` now means the bus inside the backend. A
+  `NATS_URL` naming the compose NATS (`nats://nats:4222`) stops the backend: `NATS_URL` and
+  `NATS_EMBEDDED_DIR` both set refuse to start. Remove it. `NATS_USER` and `NATS_PASSWORD`
+  set for the old container are ignored, with a warning; remove them too. To keep a NATS
+  server of your own, set `NATS_URL` to it and `NATS_EMBEDDED_DIR=` (empty): an empty value
+  turns the bus inside the backend off.
+- **Events in flight.** The old container's stream does not move into the backend: what
+  was accepted and not yet applied when you upgrade is dropped, with the dead letters and
+  the merge gate's batch records. Upgrade when no report is on its way. A connector's next
+  run sends its estate again; a merge-gate check that was waiting on its report fails
+  closed, and is run again.
+- **Anything else on the compose stack.** `make down` removes the old container
+  (`--remove-orphans`); with `docker compose` alone, `docker compose up -d
+  --remove-orphans`.
+- **Contributors.** `make up` starts Postgres alone, and `make run-backend` keeps the bus's
+  stream in `.data/nats`. A `.env` with `NATS_URL=nats://localhost:4222` makes it refuse
+  to start: empty it. The broker's integration tests need a NATS server of their own
+  ([CONTRIBUTING](../CONTRIBUTING.md#dev-loop)).
+
+---
+
+## 1.39.4
+
+### Helm: a default install runs the production profile, and names its credentials
+
+**Affects you if** you install or upgrade the chart with `backend.env` or
+`networkPolicy.enabled` left at their defaults. The single-VM recipe and `make demo` do not
+use the chart.
+
+`backend.env` now defaults to `production`, and `networkPolicy.enabled` to `true`. A release
+on the old defaults ran the demo profile: the API and ingest were open to every pod in the
+cluster, and to anyone the Service or an ingress let in. In the production profile the
+backend refuses to start without an API credential and an ingest secret, so the chart now
+refuses to render until it knows where they come from, with an error that names the choices:
+
+- `secrets.generate=true`: the chart generates an admin token, the ingest secret and the
+  encryption keys, and keeps them across upgrades. `helm install` and `helm upgrade` only;
+- `secrets.existingSecret`: a Secret you manage, the way that works under Argo CD and Flux;
+- `auth.apiTokens` (or `auth.oidc.*`) together with `ingest.hmacSecret`, as values;
+- `backend.env=demo`, to keep running unauthenticated in a cluster you trust.
+
+What to do before the next `helm upgrade`:
+
+- **To keep a release as it ran**, open, add `--set backend.env=demo`.
+- **To move it to the production profile**, pick one of the other three. From the next
+  start, every API caller needs the token and every scanner that posts to `/ingest` has to
+  sign with the secret. With `secrets.generate=true` the install notes print how to read
+  both back.
+- **NetworkPolicy** comes on either way: the bundled Postgres and NATS then accept the
+  backend alone. List anything else that connects to Postgres, a backup job say, in
+  `networkPolicy.postgresFrom`; the bus has no such list, so something else on it needs
+  `networkPolicy.enabled=false`. No policy selects the backend or the dashboard unless
+  `networkPolicy.backendFrom` is set, so the ingress controller reaches them as before.
+  Under CloudNativePG the operator must run in `postgres.cloudnativepg.operatorNamespace`
+  (`cnpg-system` by default), or it loses its instances.
+
+To see which profile a release runs:
+
+```bash
+kubectl get configmap <release>-perspectivegraph-config -o jsonpath='{.data.PG_ENV}'
+```
+
+### Encrypted stores refuse a record the key did not seal
+
+**Affects you if** `STORE_ENCRYPTION_KEY` is set and the stores already held data when it
+was: the file-backed governance stores (`SUPPRESSIONS_PATH`, `TICKETS_PATH`,
+`VALIDATIONS_PATH`, `HISTORY_PATH`) and the audit log - on `AUDIT_LOG_PATH`, or in the
+database under `GOVERNANCE_BACKEND=postgres`. Stores that had a key from their first
+write, as the single-VM recipe's do, are sealed already. A Helm release that moves to
+`secrets.generate=true` (above) with `persistence.enabled` gets a key for the first time,
+and is affected.
+
+With a key, the engine used to read a record it had not sealed, so that stores written
+before the key stayed readable. The same rule let anyone who could write to the volume,
+without the key, add a suppression that hides a path, or rewrite the audit chain, whose
+hashes carry no key. Such a record is now refused. On a file store or the audit log's
+file, the engine stops at startup with `data is not sealed with STORE_ENCRYPTION_KEY` and
+the way out in the log. In the database, where the engine appends without reading back,
+`verify-audit -postgres` fails on it.
+
+What to do: seal what predates the key, once, with the engine stopped. See what it finds
+first:
+
+```bash
+perspectivegraph seal-stores -dry-run
+perspectivegraph seal-stores
+```
+
+It reads the stores, the key and the governance backend from the environment, as the
+server does; with compose, run it as `docker compose --profile app run --rm backend
+seal-stores`. It reports each store it seals, and it refuses to seal an audit chain that
+does not verify. On Kubernetes, set `crypto.sealExisting=true` for one `helm upgrade`,
+check that the backend's log names each store as sealed, and set it back to `false`: left
+on, every start seals whatever plaintext it finds.
+
+A record that turns up in plaintext after the stores were sealed was not written by the
+engine. Compare the store with a backup before you seal anything.
+
+### A tenant has one spelling, from authentication on
+
+**Affects you if** a tenant name in `API_TOKENS`, the OIDC tenant claim, `X-Tenant` with
+`INGEST_HMAC_SECRETS`, or `CONNECTOR_TENANT` has capitals, spaces, or characters outside
+`[a-z0-9_]`. A deployment whose tenants are all written that way already sees no change.
+
+The engine normalizes a tenant's name (`Acme-Corp` is `acme_corp`), and the graph, the
+analyzer and the history always keyed it so. The suppressions, tickets and verdicts kept
+the name as the token spelt it instead. For the verdicts, two halves of the engine never
+met for such a tenant: the analyzer's calibration trend, read under the normalized name,
+left out every verdict posted through the API, and the dashboard, read under the token's
+spelling, left out the verdicts the KEV holdout records. Authentication now normalizes the
+tenant once, and every store keys it that way:
+
+- The records written under the old spelling move to the normalized one at startup. In
+  the database, the backend's log says `rows re-keyed to the normalized tenant`. In the
+  file stores they are read normalized, and written out at the next change.
+- Where two spellings of one tenant suppressed the same path, the later decision stands.
+- `/auth/me` and the audit records written from now on carry the normalized name. The
+  records already in the audit log keep the name they were written with, because the
+  chain covers it.
+
+What to do: nothing, for the upgrade itself. Before **rolling back** to an earlier release,
+restore the governance stores from a backup taken before this one: earlier releases look
+the moved records up under the old spelling, and would not find them.
+
+### Single VM: Caddy is built with Go 1.27.4 and OpenTelemetry 1.47.0
+
+**Affects you if** you run the single-VM recipe (`make prod-init`). Nothing else contains
+Caddy: neither the Helm chart nor the other compose files use it. The engine's images are
+built with Go 1.27.4 as well, and need only the usual upgrade.
+
+The recipe compiled Caddy with Go 1.27.3, whose `net/http` carries GO-2026-6859
+(CVE-2026-97054): once a `MaxBytesReader` limit is exceeded, Go sets `Connection: close` on
+the response without synchronisation, and an HTTP/1 server whose handler reads the request
+body while a response header is being written can panic on the race. `govulncheck` traces
+calls from Caddy into the package, as it does from the engine, and Go 1.27.4 fixes it.
+
+The same build moves OpenTelemetry's `sdk`, `sdk/log` and `trace` to 1.47.0, out of
+GHSA-q7gw-24fr-5p69 (CVE-2026-128085): `AttributeValueLengthLimit` did not shorten a value
+made of U+FFFD runes. In Caddy only the `tracing` directive sets up the SDK that applies the
+limit, and the recipe's Caddyfile does not use it, so this one is not reached; the bump keeps
+the image clear of it all the same.
+
+What to do: upgrade as [the recipe describes](manual/single-vm.md#upgrade). `make prod-init`
+rebuilds Caddy's image; `docker compose up -d` on its own keeps the old one running. To see
+what the running Caddy was built with:
+
+```bash
+docker compose exec caddy caddy build-info | grep -E '^go[[:space:]]|otel/sdk[[:space:]]'
+```
+
+The two lines name `go1.27.4` and `v1.47.0` once the upgrade is done.
+
+## 1.39.3
+
+### Single VM: Caddy is built with klauspost/compress 1.20.4
+
+**Affects you if** you run the single-VM recipe (`make prod-init`). Nothing else contains
+Caddy: neither the Helm chart nor the other compose files use it.
+
+The recipe compiled Caddy 2.11.9 with `github.com/klauspost/compress` v1.20.1, the version
+that release requires. GO-2026-6865 (CVE-2026-116591), a panic on two-block frames in its
+FSE and Huffman coders, is filed against it, and unlike the HTTP/2 advisories of 1.37.0 this
+one is reached: the recipe's Caddyfile compresses responses with `encode zstd gzip`, and
+`govulncheck` traces calls from Caddy into the advised functions. No Caddy release moves the
+dependency yet, so [`deploy/caddy/go.mod`](../deploy/caddy/go.mod) now names v1.20.4, and CI
+runs `govulncheck` on that module as it does on the engine.
+
+What to do: upgrade as [the recipe describes](manual/single-vm.md#upgrade). `make prod-init`
+rebuilds Caddy's image; `docker compose up -d` on its own keeps the old one running. To see
+what the running Caddy was built from:
+
+```bash
+docker compose exec caddy caddy build-info | grep klauspost/compress
+```
+
+The line names `v1.20.4` once the upgrade is done.
+
 ## 1.39.2
 
 ### Ingest refuses v1 signatures by default, and the gate no longer sends one

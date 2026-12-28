@@ -9,6 +9,133 @@ When a release needs you to **do** something - set a new variable, change a requ
 send - that is in [docs/UPGRADING.md](docs/UPGRADING.md). Read it before upgrading; a
 version absent from it needs no action.
 
+## [1.44.1](https://github.com/luiacuaniello/perspectivegraph/compare/v1.44.0...v1.44.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **gate:** judge what a plan uses and does not hold as unknown ([#532](https://github.com/luiacuaniello/perspectivegraph/issues/532)) ([47f0e91](https://github.com/luiacuaniello/perspectivegraph/commit/47f0e91181ae58e8875c4daa267b4aeaa1606b8c))
+* **gate:** list interfaces whose addresses a plan does not show ([#520](https://github.com/luiacuaniello/perspectivegraph/issues/520)) ([74d3430](https://github.com/luiacuaniello/perspectivegraph/commit/74d34302522cfe8684df42518e7745c9a5d9d143))
+* **gate:** read more of what a plan's Elastic IPs and interfaces reach ([#518](https://github.com/luiacuaniello/perspectivegraph/issues/518)) ([37f279c](https://github.com/luiacuaniello/perspectivegraph/commit/37f279c0daff086033d2ef89f4225b35b5bdf9f1))
+
+## [1.44.0](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.4...v1.44.0) (2026-12-18)
+
+
+### Features
+
+* keep new graphs in plain tables, deprecate Apache AGE ([#489](https://github.com/luiacuaniello/perspectivegraph/issues/489)) ([b176201](https://github.com/luiacuaniello/perspectivegraph/commit/b176201425bc75f468750c67aed760ce90338d17))
+
+
+### Bug Fixes
+
+* **deps:** serve the dashboard with nginx 1.31.11 for six nginx CVEs ([03a8940](https://github.com/luiacuaniello/perspectivegraph/commit/03a8940a606e09d12923614337eda21fc93a24d2))
+* **gate:** read more of an instance's network interfaces ([#516](https://github.com/luiacuaniello/perspectivegraph/issues/516)) ([93694ef](https://github.com/luiacuaniello/perspectivegraph/commit/93694efcf1f29b61f9880cb568a8b2d997a294a6))
+* **gate:** read more of what a Terraform plan gives an instance ([#514](https://github.com/luiacuaniello/perspectivegraph/issues/514)) ([9f994e5](https://github.com/luiacuaniello/perspectivegraph/commit/9f994e50893ea56460699985a60807dcf7153851))
+
+## [1.43.4](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.3...v1.43.4) (2026-12-16)
+
+
+### Bug Fixes
+
+* build with Go 1.27.5 and NATS 2.15.4 for six stdlib advisories ([#506](https://github.com/luiacuaniello/perspectivegraph/issues/506)) ([7deeb0a](https://github.com/luiacuaniello/perspectivegraph/commit/7deeb0a7431242bd815ef3a17a6a3fe15f3ba236))
+* **gate:** read a list the provider plans as it was as unknown ([#494](https://github.com/luiacuaniello/perspectivegraph/issues/494)) ([9367a61](https://github.com/luiacuaniello/perspectivegraph/commit/9367a6139e469a4bb1589ddba5e03e9cb416c363))
+* **gate:** read more of what a Terraform plan leaves to apply ([#496](https://github.com/luiacuaniello/perspectivegraph/issues/496)) ([5ecb2fa](https://github.com/luiacuaniello/perspectivegraph/commit/5ecb2fa2d06be7693528f027e2294070189450c1))
+
+## [1.43.3](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.2...v1.43.3) (2026-12-10)
+
+
+### Bug Fixes
+
+* **gate:** read what AWS and the provider add to a Terraform plan ([#490](https://github.com/luiacuaniello/perspectivegraph/issues/490)) ([1469335](https://github.com/luiacuaniello/perspectivegraph/commit/14693359be7d6b1dbdad9d077df260c5b1394b57))
+
+## [1.43.2](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.1...v1.43.2) (2026-12-09)
+
+
+### Bug Fixes
+
+* guard every GraphQL transport, name audit gaps, close gate passes ([#482](https://github.com/luiacuaniello/perspectivegraph/issues/482)) ([5c950e5](https://github.com/luiacuaniello/perspectivegraph/commit/5c950e51579d98764d1a9e1f68eb0ed71e9c05ea))
+* settle every Terraform read, serve GraphQL with our own transport ([#487](https://github.com/luiacuaniello/perspectivegraph/issues/487)) ([e7ff269](https://github.com/luiacuaniello/perspectivegraph/commit/e7ff269a718c00c7799e28f8ec83d84bdee450a4))
+
+## [1.43.1](https://github.com/luiacuaniello/perspectivegraph/compare/v1.43.0...v1.43.1) (2026-12-07)
+
+
+### Bug Fixes
+
+* **gate:** bound reference following in the Terraform plan reader ([#478](https://github.com/luiacuaniello/perspectivegraph/issues/478)) ([02aba2c](https://github.com/luiacuaniello/perspectivegraph/commit/02aba2c0ae3e996443bb5aff4758f5330ed18e9a))
+* **gate:** read plans in the compute pool and close false passes ([#480](https://github.com/luiacuaniello/perspectivegraph/issues/480)) ([610128d](https://github.com/luiacuaniello/perspectivegraph/commit/610128d9dd72d1cbcc69e4928cee285dd0b2717d))
+
+## [1.43.0](https://github.com/luiacuaniello/perspectivegraph/compare/v1.42.1...v1.43.0) (2026-12-05)
+
+
+### Features
+
+* a new logo - the v of the wordmark narrows to a node ([#467](https://github.com/luiacuaniello/perspectivegraph/issues/467)) ([e85fac8](https://github.com/luiacuaniello/perspectivegraph/commit/e85fac82dcbc4f61501b4684c9ad627aba4bfb42))
+* **compose:** run the event bus inside the backend ([#473](https://github.com/luiacuaniello/perspectivegraph/issues/473)) ([3b4c8da](https://github.com/luiacuaniello/perspectivegraph/commit/3b4c8da89abc15b64898ad46c2d8e4f06723a142))
+* parallel risk simulation, graph paging and a stricter merge gate ([#469](https://github.com/luiacuaniello/perspectivegraph/issues/469)) ([8af3b67](https://github.com/luiacuaniello/perspectivegraph/commit/8af3b67a99afbe4fb6f9e25d75933cb9c7a43199))
+* per-tenant analysis, audit chains, graph on tables, embedded NATS ([#472](https://github.com/luiacuaniello/perspectivegraph/issues/472)) ([b536fe5](https://github.com/luiacuaniello/perspectivegraph/commit/b536fe5041f7dc3de02372911644e7c715c946c1))
+* shared graph version, set-based AGE writes, gate lane, tracing ([#470](https://github.com/luiacuaniello/perspectivegraph/issues/470)) ([994de79](https://github.com/luiacuaniello/perspectivegraph/commit/994de79eec6a8a51374e9b5f26f201205d564e7d))
+
+
+### Bug Fixes
+
+* **dashboard:** no "leaning" clause before there is a lean ([#466](https://github.com/luiacuaniello/perspectivegraph/issues/466)) ([faf81fc](https://github.com/luiacuaniello/perspectivegraph/commit/faf81fc447b855455c89dc0542d0d859c91d4dc6))
+
+## [1.42.1](https://github.com/luiacuaniello/perspectivegraph/compare/v1.42.0...v1.42.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **deps:** ship nginx 1.31.10 and take cross-spawn 7.1.2 ([#464](https://github.com/luiacuaniello/perspectivegraph/issues/464)) ([7f08876](https://github.com/luiacuaniello/perspectivegraph/commit/7f08876beea55be8b6ec4216f5cff47cc295adad))
+
+## [1.42.0](https://github.com/luiacuaniello/perspectivegraph/compare/v1.41.0...v1.42.0) (2026-11-30)
+
+
+### Features
+
+* KubeHound lab for the k8s collector, and the RBAC fixes it found ([#455](https://github.com/luiacuaniello/perspectivegraph/issues/455)) ([5e08938](https://github.com/luiacuaniello/perspectivegraph/commit/5e0893899bd21f8492fef1d6262b30f292096343))
+
+## [1.41.0](https://github.com/luiacuaniello/perspectivegraph/compare/v1.40.0...v1.41.0) (2026-11-28)
+
+
+### Features
+
+* commit verdict page, keyboard triage, other routes, ATT&CK card ([#453](https://github.com/luiacuaniello/perspectivegraph/issues/453)) ([fdea681](https://github.com/luiacuaniello/perspectivegraph/commit/fdea68107e3f924b86dd55f543005907cd4e2c71))
+
+## [1.40.0](https://github.com/luiacuaniello/perspectivegraph/compare/v1.39.5...v1.40.0) (2026-11-25)
+
+
+### Features
+
+* show which release the engine runs ([#448](https://github.com/luiacuaniello/perspectivegraph/issues/448)) ([6bafdfc](https://github.com/luiacuaniello/perspectivegraph/commit/6bafdfc02444fbd0c43da9c297dfc4d25ab47e07))
+
+
+### Bug Fixes
+
+* **deps:** serve the dashboard with nginx 1.31.9 for ten nginx CVEs ([b4339e6](https://github.com/luiacuaniello/perspectivegraph/commit/b4339e628f8d500fd5bf69227539b1fde8f6117d))
+
+## [1.39.5](https://github.com/luiacuaniello/perspectivegraph/compare/v1.39.4...v1.39.5) (2026-11-19)
+
+
+### Bug Fixes
+
+* **deps:** ship NATS 2.15.3, built with Go 1.27.4 for GO-2026-6859 ([#437](https://github.com/luiacuaniello/perspectivegraph/issues/437)) ([d7e78ea](https://github.com/luiacuaniello/perspectivegraph/commit/d7e78eaabbe153ca48005d521d84e549fb1cb36c))
+
+## [1.39.4](https://github.com/luiacuaniello/perspectivegraph/compare/v1.39.3...v1.39.4) (2026-11-14)
+
+
+### Bug Fixes
+
+* **api:** show an app-scoped caller only its own crown jewels ([#418](https://github.com/luiacuaniello/perspectivegraph/issues/418)) ([8d27bba](https://github.com/luiacuaniello/perspectivegraph/commit/8d27bba37675c6c1c853020a0672470821d14c86))
+* build with Go 1.27.4 for the net/http advisory GO-2026-6859 ([#423](https://github.com/luiacuaniello/perspectivegraph/issues/423)) ([16839bb](https://github.com/luiacuaniello/perspectivegraph/commit/16839bb55d280285f4e7bea341ee61f14ec7d942))
+* **security:** secure defaults for the chart, the stores and tenants ([#424](https://github.com/luiacuaniello/perspectivegraph/issues/424)) ([6840ba7](https://github.com/luiacuaniello/perspectivegraph/commit/6840ba77bb73521d46dbec46d5837e42f0dffdba))
+
+## [1.39.3](https://github.com/luiacuaniello/perspectivegraph/compare/v1.39.2...v1.39.3) (2026-11-10)
+
+
+### Bug Fixes
+
+* **caddy:** build the single-VM Caddy with klauspost/compress 1.20.4 ([#416](https://github.com/luiacuaniello/perspectivegraph/issues/416)) ([3a45e86](https://github.com/luiacuaniello/perspectivegraph/commit/3a45e86c5f1c0d5c77c9262ea965bcd72439c3c3))
+
 ## [1.39.2](https://github.com/luiacuaniello/perspectivegraph/compare/v1.39.1...v1.39.2) (2026-10-28)
 
 

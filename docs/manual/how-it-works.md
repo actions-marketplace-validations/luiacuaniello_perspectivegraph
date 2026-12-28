@@ -18,8 +18,8 @@ S(P) = ∏  p(vᵢ, vᵢ₊₁)
 ```
 
 Taking `-ln` turns this into an additive cost `w = -ln p`, so the **highest-probability path is the
-shortest path** - found with Dijkstra from every seed, then surfaced as
-**Critical Attack Path** events.
+shortest path** - found with Dijkstra from every seed, then listed by
+priority.
 
 **Seed origin (two threat models).** By default the only seeds are *Internet-Exposed* nodes, so a path
 is the crisp "reachable from the internet -> sensitive asset" story. A second, opt-in lens
@@ -67,40 +67,25 @@ PerspectiveGraph is **event-driven and modular**. Each layer is decoupled so ind
 sensors can be swapped without touching the core. Data flows in one direction: raw scanner output →
 normalized events → graph → attack paths → actions.
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ 1. INGESTION LAYER  (Go plugins)                                              │
-│    Static collectors (Trivy, Semgrep, …)        - push via webhook / file     │
-│    Agentless connectors (AWS, Azure: fixtures)  - scheduled PULL, leader-only │
-│    Discovery collectors (K8s, cloud-net, IAM)   - topology & privesc graph    │
-│    Runtime collectors (Falco / eBPF)            - live syscall stream         │
-│    → push and pull both normalize to an event and publish it on the same bus  │
-└───────────────────────────────────┬───────────────────────────────────────────┘
-                                     │  NATS JetStream  (subject: perspective.events.*)
-                                     ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ 2. NORMALIZATION & IDENTITY RESOLUTION                                        │
-│    Maps every tool's vocabulary onto one common Ontology.                      │
-│    Deduplicates assets (Trivy "image:tag" == ECR ARN == K8s PodSpec).         │
-└───────────────────────────────────┬───────────────────────────────────────────┘
-                                     ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ 3. GRAPH CORE   (PostgreSQL + Apache AGE, openCypher)                          │
-│    Stores the directed graph G = (V, E). Upserts nodes & edges.               │
-└───────────────────────────────────┬───────────────────────────────────────────┘
-                                     ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ 4. ATTACK PATH ANALYZER                                                       │
-│    Traverses from `internet-exposed` seeds to `sensitive-asset` targets.      │
-│    Scores paths: S(P) = ∏ p(edge). Emits Critical Attack Path events.         │
-└───────────────────────────────────┬───────────────────────────────────────────┘
-                                     ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ 5. ACTION & FEEDBACK + API (BFF)                                              │
-│    GraphQL API for the dashboard. PR comments for devs. Policy invariants     │
-│    for architects. Auto-remediation suggestions (Terraform / K8s NetworkPol). │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
+![Architecture, from top to bottom. Scanners and CI jobs push reports and dumps to the ingest server; connectors pull from AWS and Kubernetes. Both publish events on NATS JetStream. The normalizer writes them into the graph in PostgreSQL. The analyzer reads the graph and hands ranked attack paths to the API, which answers people, CI and AI agents, and to the actions, which post to GitHub, GitLab and webhooks.](../diagrams/architecture.svg)
+
+1. **Ingestion.** Scanner reports, Falco alerts and dumps of a cluster or an account are pushed to
+   `POST /ingest/{source}`. Connectors, once you enable them, pull instead: from AWS, and from the
+   cluster the engine runs in. Either way a collector turns the input into events in one vocabulary,
+   the [ontology](#the-ontology), and they go on the same bus.
+2. **Normalization and identity resolution.** What several tools say of one asset meets on one node.
+   Images are matched by name and tag, whatever registry each tool names: Trivy's `image:tag`, an ECR
+   reference and a pod's spec with the same tag are one image. A workload pinned by digest is
+   matched only with a scan of that same reference. Credentials that a scanner copied are masked
+   before they reach the graph, as far as they can be recognized.
+3. **Graph core.** The directed graph `G = (V, E)`, one per tenant, in PostgreSQL: in plain tables,
+   or in Apache AGE (deprecated).
+4. **Attack path analyzer.** Looks for the routes from exposed nodes to sensitive assets, scores each
+   one with `S(P) = ∏ p(edge)`, and checks the policy invariants.
+5. **API and actions.** The API answers the dashboard, the merge gate and AI agents, and takes in what
+   people decide: suppressions, tickets, red-team verdicts. The actions comment on pull requests, set
+   a commit status and send alerts, once you configure them. A generated fix becomes a pull request
+   only when someone asks for it.
 
 ## The ontology
 
@@ -111,7 +96,7 @@ The common vocabulary every collector maps onto. Defined in
 | --- | --- | --- |
 | **Infrastructure** | `VirtualMachine`, `Container`, `Function`, `API`, `VPC`, `LoadBalancer`, `Database`, `Bucket` | `HOSTS`, `CONNECTS_TO`, `EXPOSES`, `ROUTES_TO` |
 | **Code / App** | `Repository`, `Package`, `Library`, `Image` | `DEPENDS_ON`, `COMPILED_INTO`, `BUILT_FROM` |
-| **Identity** | `User`, `IAM_Role`, `ServiceAccount` | `ASSUMES`, `HAS_PERMISSION`, `CAN_ESCALATE_TO` |
+| **Identity** | `User`, `IAM_Role`, `ServiceAccount`, `IdentityProvider` | `ASSUMES`, `HAS_PERMISSION`, `CAN_ESCALATE_TO`, `AUTHENTICATES`, `ESCAPES_TO` |
 | **Security** | `CVE`, `Weakness`, `Misconfiguration`, `Secret` | `AFFECTS`, `EXPLOITS`, `MITIGATES` |
 
 `CVE` is a known vulnerability in a dependency (from Trivy); `Weakness` is a
@@ -155,17 +140,18 @@ contract collectors must satisfy - everything downstream consumes it:
 
 | Layer | Package | Responsibility |
 | --- | --- | --- |
-| Ingestion (push) | `internal/ingestion` | HTTP webhook + collectors: scanners (`trivy`, `semgrep`, `custodian`, `falco`, `build`), discovery (`k8s` incl. deep RBAC escalation, `cloudnet`, `iam` privesc), identity federation (`sso`: IdP→User→IAM_Role) and supply-chain (`supplychain`: cosign/SLSA trust + SBOM) |
-| Connectors (pull) | `internal/connector` | Agentless, scheduled PULL sources that feed the **same** bus, so the whole downstream pipeline is reused. A leader-only `Scheduler` (mirrors `analyzer.Service`) polls each `Connector`, isolates per-source failures, and exposes health at `GET /connectors` + `connector_*` metrics. Connector `aws` reuses the `cloudnet`/`iam` collectors verbatim (transport-abstracted: `fixtures` for demo/test, `aws-sdk-go-v2` for live); `azure` maps normalized `az` network state (NSG CIDR rules + ASG sources, VMs, VNet peerings) onto the `cloudnet` shape - ASG micro-segmentation becomes SG-to-SG so the east-west path forms - then reuses that collector (transport-abstracted: `fixtures`, with `azure-sdk-for-go` the wired extension point) |
-| Bus | `internal/broker` | NATS JetStream publish/subscribe |
+| Ingestion (push) | `internal/ingestion` | HTTP webhook + collectors: scanners (`trivy`, `semgrep`, `custodian`, `falco`, `build`), discovery (`k8s` incl. deep RBAC escalation, `cloudnet`, `eks`, `lambda`, `apigateway`, `iam` privesc), identity federation (`sso`: IdP→User→IAM_Role), data classification (`dataclass`) and supply-chain (`supplychain`: cosign/SLSA trust + SBOM) |
+| Connectors (pull) | `internal/connector` | Agentless, scheduled PULL sources that feed the **same** bus, so the whole downstream pipeline is reused. A leader-only `Scheduler` (mirrors `analyzer.Service`) polls each `Connector`, isolates per-source failures, and exposes health at `GET /connectors` + `connector_*` metrics. Connector `aws` reuses the `cloudnet`, `iam`, `eks`, `lambda` and `apigateway` collectors verbatim (transport-abstracted: `fixtures` for demo/test, `aws-sdk-go-v2` for live); `kubernetes` reads the cluster the engine runs in and passes it to the `k8s` collector; `azure` maps normalized `az` network state (NSG CIDR rules + ASG sources, VMs, VNet peerings) onto the `cloudnet` shape - ASG micro-segmentation becomes SG-to-SG so the east-west path forms - then reuses that collector (from `fixtures` only: it has no live transport yet) |
+| Bus | `internal/broker` | NATS JetStream publish/subscribe, on two lanes: an ingest that names a commit (`?sha=`), which a merge gate may be waiting on, has its own durable consumer, so it never queues behind a connector's resync. A NATS server of its own, or, for one process, one inside it (`NATS_EMBEDDED_DIR`), with no port open |
 | Normalization | `internal/normalization` | identity resolution (image dedup, container→image) with **join confidence + provenance** (`resolution_method` / `resolution_confidence` / `resolution_alias`), event → graph |
-| Graph | `internal/graph` | `Store` interface + in-memory & Apache AGE implementations (native agtype node/edge properties; optional DB-side `CriticalPaths` via Cypher, safe-railed; optional `Pruner` capability - `last_seen` staleness TTL so departed assets don't become phantom paths) |
+| Graph | `internal/graph` | `Store` interface + in-memory, plain PostgreSQL tables (`relational`, the default) and Apache AGE (deprecated: 2.0.0 removes it) implementations (optional `Pruner` capability - `last_seen` staleness TTL so departed assets don't become phantom paths; on AGE, native agtype node/edge properties and an optional DB-side `CriticalPaths` via Cypher, safe-railed). The plain tables find every row by its primary key; AGE is written with set-based SQL on its label tables, every row found through an index and an unchanged row not written at all. Both keep a graph version in the database that every replica reads, which moves only when something an analysis reads changed |
 | Analyzer | `internal/analyzer` | reachability (in-process Dijkstra by default; opt-in DB-side Cypher) + path scoring + runtime confirmation; Yen K-shortest, Monte Carlo risk quantification, what-if simulation |
 | Compliance | `internal/compliance` | render attack-path posture as a NIST OSCAL 1.1.2 assessment-results document |
 | Observability | `internal/metrics` | Prometheus collectors (ingest/normalize/analyzer/dead-letter) exposed at `/metrics`. Open and unthrottled so a scrape never starves - and on the API's own port, with `tenant` labels, so do not publish that port (see [THREAT-MODEL](../THREAT-MODEL.md)) |
+| Tracing | `internal/tracing` | OpenTelemetry spans over OTLP/HTTP, off until `OTEL_EXPORTER_OTLP_ENDPOINT` is set: the ingest request, its publish, each message's consumption and graph write (the trace rides the NATS headers as W3C `traceparent`, so it crosses replicas), every analysis pass and every API request. Hand-written on the protobuf wire format the build already links, so it adds no module; batched, retried on 429, 502, 503 and 504 with `Retry-After`, dropped rather than blocking when the queue is full (`perspectivegraph_tracing_spans_total{outcome}`) |
 | Request correlation | `internal/reqid` | stamps every request with an id, echoed in `X-Request-Id`, attached to context-aware log lines and written into the audit record's `fields.request_id` - so one call joins the audit log, the application log and what a user reports. An inbound id is honoured only when short and alphanumeric, since that value is echoed and logged |
 | Rate limiting | `internal/ratelimit` | per-client-IP token-bucket middleware for the ingest and API servers, with a capped client table (a flood of spoofed IPv6 sources cannot grow it without bound) and a shared overflow bucket past the cap |
-| Leader election | `internal/leader` | Postgres advisory-lock singleton so only one replica fires at-most-once side-effects |
+| Leases and leader election | `internal/leader` | Postgres advisory locks: a lease per tenant shares the analysis out among the replicas - the holder analyses the tenant, publishes its passes for the others to serve, and alone fires its side effects - and one leader runs the connectors and the audit log's retention and anchors |
 | Policy | `internal/policy` | architectural invariants (forbidden graph shapes) |
 | Action | `internal/action` | GitHub/GitLab PR/MR commenters (shared base) |
 | Remediation | `internal/remediation` | generate K8s NetworkPolicy / Terraform to cut an edge; each fix records the structured edge it cuts so the API can *verify* it via what-if |
@@ -183,7 +169,7 @@ The full, dated feature history is in [CHANGELOG.md](../../CHANGELOG.md).
 100% open source, no vendor lock-in, no "freemium" walls (Apache 2.0 / MIT / CNCF only):
 
 - **Core:** Go (concurrency, tiny static binaries, cloud-native)
-- **Graph DB:** PostgreSQL + [Apache AGE](https://age.apache.org/) (openCypher)
+- **Graph DB:** PostgreSQL, in plain tables; [Apache AGE](https://age.apache.org/) (openCypher) is deprecated, and 2.0.0 removes it
 - **Event bus:** [NATS JetStream](https://nats.io/)
 - **Search:** OpenSearch *(optional - `make up-search` + `OPENSEARCH_URL=http://localhost:9200`)*
 - **Threat intel:** CISA KEV + FIRST EPSS *(optional - `THREATINTEL=on`)*
@@ -192,8 +178,8 @@ The full, dated feature history is in [CHANGELOG.md](../../CHANGELOG.md).
 - **Sensors:** Trivy, Semgrep, Cloud Custodian, Falco, CI build-provenance (`/ingest/build`), supply-chain cosign/SLSA/SBOM (`/ingest/supplychain`)
 - **Discovery:** Kubernetes (`/ingest/k8s`, incl. **container-escape** detection → ATT&CK T1611), cloud-network (`/ingest/cloudnet`), IAM privilege-escalation graph (`/ingest/iam`), and SSO/IdP federation (`/ingest/sso`)
 - **Data classification:** Macie/DLP findings (`/ingest/dataclass`) mark assets as sensitive assets with an authoritative `classified:<source>:<kind>` basis
-- **Agentless connectors:** scheduled, leader-only **PULL** sources that reach out to a cloud account instead of waiting for an upload (`CONNECTORS_ENABLED`, health at `GET /connectors`). Connectors: **AWS** (`aws`), live through the AWS SDK with read-only credentials, and **Azure** (`azure`), which maps normalized `az` state but runs from fixtures only: its live SDK transport is not wired yet, and `AZURE_CONNECTOR_MODE=sdk` refuses to start
+- **Agentless connectors:** scheduled, leader-only **PULL** sources that reach out to a cloud account or a cluster instead of waiting for an upload (`CONNECTORS_ENABLED`, health at `GET /connectors`). Connectors: **AWS** (`aws`), live through the AWS SDK with read-only credentials; **Kubernetes** (`kubernetes`), live on the cluster the engine runs in; and **Azure** (`azure`), which maps normalized `az` state but runs from fixtures only: its live SDK transport is not wired yet, so with `AZURE_CONNECTOR_MODE=sdk` the connector stays off
 - **Multi-tenant + SSO:** per-tenant isolated graphs (proven by test), bearer/OIDC auth with per-tenant/per-app/role RBAC, and a runtime login gate (`GET /auth/config` → token or "Sign in with SSO")
-- **Dev workflow:** GitHub PR comment + a **PR merge-gate status** (red when the change opens an internet→sensitive-asset path; the CI gate compares the change with the estate), and **remediation-as-PR** (`POST /remediation/pr` opens a branch+commit+PR with the fix)
+- **Dev workflow:** GitHub PR comment + a **PR merge-gate status** (red when the change opens an internet→sensitive-asset path; the CI gate compares the change with the estate; its Details link opens the commit's page in the dashboard), and **remediation-as-PR** (`POST /remediation/pr` opens a branch+commit+PR with the fix)
 - **AI-native (Claude *or* HuggingFace):** natural-language Q&A over the graph, a board-level executive summary, and plain-English path explanations - grounded in the live attack paths (`ANTHROPIC_API_KEY`, or a free `HF_TOKEN`)
-- **ATT&CK:** each kill-chain hop mapped to a MITRE ATT&CK technique + tactic
+- **ATT&CK:** each kill-chain hop mapped to a MITRE ATT&CK technique + tactic, and the techniques the open routes use counted on Today

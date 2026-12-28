@@ -6,17 +6,22 @@
 // How the library gets loaded depends on the server, and that difference decides
 // whether this store works on a managed PostgreSQL at all - see resolveLoadMode.
 //
-// Injection model. AGE cannot bind labels/edge-types as parameters and its
-// agtype value binding is awkward, so values are inlined into the Cypher text.
-// Three layers keep that safe:
+// Writes are SQL, not Cypher (write.go): a batch's vertices and edges go into the label
+// tables with a few set-based statements per label, and Prune and Sweep delete the same
+// way. AGE's Cypher SET and DELETE find each row they change by scanning its whole label
+// table, which made a large load, a resync and a prune quadratic. Reads stay Cypher.
 //
-//   - the Cypher body is wrapped in a *randomized* dollar-quote tag ($pg<rand>$)
-//     that a value cannot contain, so a value can never break out to the SQL
-//     layer (the previous fixed $perspective$ tag was forgeable);
-//   - string values are single-quoted and escaped by cypherQuote, so they can't
-//     break out of the Cypher string literal;
-//   - labels and edge types are validated against the ontology allowlist, and
-//     the graph name against a strict identifier pattern, before interpolation.
+// Injection model. No value is written into a statement's text. A write's statements are
+// fixed but for the tables they name - the graph name, matched against a strict identifier
+// pattern, and a label or edge type, validated against the ontology allowlist, both
+// quoted - and every id and property travels in a bound array as agtype text. A Cypher
+// read binds its values too: the statement refers to them as $id or $since, and they
+// travel in one agtype map passed to cypher() as $1 (cypherStmt). What a Cypher text still
+// holds is what AGE cannot take as a parameter - labels and edge types, the graph name,
+// and the bounds of the path search, integers in positions Cypher does not allow one.
+//
+// The Cypher body is wrapped in a dollar-quote tag it does not contain (dollarTag), so
+// nothing in it can end the quoted text early.
 package age
 
 import (
@@ -28,11 +33,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lib/pq"
@@ -115,9 +122,11 @@ type Store struct {
 	skipLoad bool
 	loadErr  error
 
-	// indexed memoizes which label tables already have an id index this process,
-	// so the (idempotent) CREATE INDEX runs at most once per label.
-	indexed sync.Map
+	// indexed memoizes which vertex label tables exist with their id index this process,
+	// and edgeTables which edge tables exist with their graphid index (prepareLabels,
+	// prepareEdgeTypes), so the idempotent CREATEs run at most once per label.
+	indexed    sync.Map
+	edgeTables sync.Map
 
 	// pendingReady records that the parked-edge table exists; see preparePending.
 	pendingMu    sync.Mutex
@@ -127,6 +136,14 @@ type Store struct {
 	// prepareProvenance.
 	provMu    sync.Mutex
 	provReady bool
+
+	// versionReady records that the graph-version table exists; see prepareVersion.
+	versionMu    sync.Mutex
+	versionReady bool
+
+	// stampRefresh is how stale a stored last_seen may be before a write that changes
+	// nothing else rewrites it (SetStampRefresh); 0 rewrites it every time.
+	stampRefresh atomic.Int64
 }
 
 func newStore(dsn, graphName string) (*Store, error) {
@@ -174,10 +191,9 @@ func (s *Store) ensureGraph(ctx context.Context) error {
 		return fmt.Errorf("ping postgres: %w", err)
 	}
 	return s.withAGE(ctx, func(tx *sql.Tx) error {
-		// Graph name is identifier-validated; safe to interpolate.
-		_, err := tx.ExecContext(ctx, fmt.Sprintf(
-			`SELECT create_graph('%s') WHERE NOT EXISTS (SELECT 1 FROM ag_catalog.ag_graph WHERE name = '%s')`,
-			s.graph, s.graph))
+		_, err := tx.ExecContext(ctx,
+			`SELECT create_graph($1) WHERE NOT EXISTS (SELECT 1 FROM ag_catalog.ag_graph WHERE name = $2)`,
+			s.graph, s.graph)
 		return err
 	})
 }
@@ -188,11 +204,11 @@ func (s *Store) Ping(ctx context.Context) error {
 	}
 	// Confirm AGE is installed and the graph exists.
 	return s.withAGE(ctx, func(tx *sql.Tx) error {
-		q, err := s.cypherSQL(`RETURN 1`, `v agtype`)
+		q, err := s.cypherSQL(`RETURN 1`, `v agtype`, nil)
 		if err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, q)
+		_, err = tx.ExecContext(ctx, q.sql, q.args()...)
 		return err
 	})
 }
@@ -241,28 +257,35 @@ func (s *Store) UpsertBatchFrom(ctx context.Context, o graph.Origin, nodes []ont
 }
 
 func (s *Store) upsertBatch(ctx context.Context, nodes []ontology.Node, edges []ontology.Edge, park bool, origin *graph.Origin) error {
-	// Every statement is built before the transaction opens, so a value the store
-	// refuses fails the event before anything is written.
-	nodeQs := make([]nodeStmts, 0, len(nodes))
-	labels := map[ontology.Label]bool{}
-	for _, n := range nodes {
-		q, err := s.nodeSQL(n)
-		if err != nil {
-			return err
-		}
-		nodeQs = append(nodeQs, q)
-		labels[n.Label] = true
+	// Every write is rendered before the transaction opens, so a value the store refuses
+	// fails the event before anything is written.
+	vertices, err := prepareVertices(nodes)
+	if err != nil {
+		return err
 	}
-	edgeQs := make([]edgeStmts, 0, len(edges))
+	held := make([]heldEdge, 0, len(edges))
+	types := map[ontology.EdgeType]bool{}
 	for _, e := range edges {
-		q, err := s.edgeSQL(e)
+		h, err := prepareEdge(e, nil)
 		if err != nil {
 			return err
 		}
-		edgeQs = append(edgeQs, q)
+		held = append(held, h)
+		types[e.Type] = true
 	}
-
-	s.prepareLabels(ctx, labels)
+	labels := make(map[ontology.Label]bool, len(vertices))
+	for _, lw := range vertices {
+		labels[lw.label] = true
+	}
+	if err := s.prepareLabels(ctx, labels); err != nil {
+		return err
+	}
+	if err := s.prepareEdgeTypes(ctx, types); err != nil {
+		return err
+	}
+	if err := s.prepareVersion(ctx); err != nil {
+		return err
+	}
 	if park {
 		if err := s.preparePending(ctx); err != nil {
 			return err
@@ -275,60 +298,55 @@ func (s *Store) upsertBatch(ctx context.Context, nodes []ontology.Node, edges []
 	}
 
 	var waiting []ontology.Edge
-	err := s.withAGE(ctx, func(tx *sql.Tx) error {
+	err = s.withAGE(ctx, func(tx *sql.Tx) error {
 		if err := s.lockForWrite(ctx, tx); err != nil {
 			return err
 		}
-		// Every statement below looks vertices up by id, one at a time, so a nested loop
-		// over the id indexes is always the right plan. The planner does not know that on
-		// a graph whose statistics predate the rows it is writing - the first large event
-		// into a new graph - and chose to sort the whole edge table for every edge instead,
-		// which made that event quadratic in its size.
+		// Every statement below joins a list of keys to a table through an index - a
+		// vertex's id, an edge's two ends, a row's graphid - so a nested loop is always the
+		// right plan. The planner does not know that on a graph whose statistics predate the
+		// rows it is writing - the first large event into a new graph - and chose to sort
+		// the whole edge table for every lookup instead.
 		if _, err := tx.ExecContext(ctx, `SET LOCAL enable_mergejoin = off`); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `SET LOCAL enable_hashjoin = off`); err != nil {
 			return err
 		}
-		for _, q := range nodeQs {
-			// Update if the vertex exists, create it if not. Under the write lock nothing
-			// else can create it in between, which is what MERGE could not promise.
-			found, err := execReturnsRow(ctx, tx, q.update)
-			if err != nil {
-				return err
-			}
-			if !found {
-				if _, err := tx.ExecContext(ctx, q.create); err != nil {
-					return err
-				}
-			}
+		changed, err := s.writeVertices(ctx, tx, vertices)
+		if err != nil {
+			return err
 		}
+		all := held
 		if park {
 			// Edges parked for any node written above get their try first, so this
 			// batch's own copy of the same edge, being newer, is the one that stays.
-			if err := s.landParked(ctx, tx, nodes); err != nil {
-				return err
-			}
-		}
-		for i, q := range edgeQs {
-			landed, err := landEdge(ctx, tx, q)
+			parked, err := s.takeParked(ctx, tx, nodes)
 			if err != nil {
 				return err
 			}
-			if !landed {
-				waiting = append(waiting, edges[i])
-			}
+			all = append(parked, held...)
 		}
-		if park {
-			for _, e := range waiting {
-				if err := s.parkEdge(ctx, tx, e, nil); err != nil {
-					return err
-				}
+		left, edgesChanged, err := s.writeEdges(ctx, tx, all)
+		if err != nil {
+			return err
+		}
+		for _, h := range left {
+			if !park {
+				waiting = append(waiting, h.edge)
+				continue
 			}
-			waiting = nil
+			if err := s.parkEdge(ctx, tx, h.edge, h.at); err != nil {
+				return err
+			}
 		}
 		if origin != nil {
-			return s.recordOrigins(ctx, tx, *origin, nodes, edges)
+			if err := s.recordOrigins(ctx, tx, *origin, nodes, edges); err != nil {
+				return err
+			}
+		}
+		if changed || edgesChanged {
+			return s.bumpVersion(ctx, tx)
 		}
 		return nil
 	})
@@ -336,122 +354,6 @@ func (s *Store) upsertBatch(ctx context.Context, nodes []ontology.Node, edges []
 		return err
 	}
 	return graph.EndpointsMissing(waiting)
-}
-
-// nodeStmts is the upsert of one vertex: update returns a row when the vertex existed,
-// and create is run when it did not.
-type nodeStmts struct{ update, create string }
-
-// nodeSQL renders the upsert of one vertex with NATIVE agtype properties (so the graph
-// is queryable in Cypher - internet_exposed/crown_jewel drive the DB-side path finder).
-// `SET n += {…}` does the property-merge contract for us (later writes win per key;
-// omitted keys, e.g. an empty name, are preserved), so no read-modify-write round-trip
-// is needed.
-//
-// The id is matched with `WHERE n.id = …`, never with a property map. AGE turns
-// `{id: …}` into a containment test (`properties @> …`) that the btree id index cannot
-// serve, so every lookup written that way scanned the whole label table - this store
-// created the index for years and never used it.
-func (s *Store) nodeSQL(n ontology.Node) (nodeStmts, error) {
-	if !ontology.IsValidLabel(n.Label) {
-		return nodeStmts{}, fmt.Errorf("refusing to upsert node with unknown label %q", n.Label)
-	}
-	props := make(map[string]any, len(n.Properties)+1)
-	for k, v := range n.Properties {
-		props[k] = v
-	}
-	if n.Name != "" {
-		props["name"] = n.Name // omitted when empty → a stub upsert never erases the stored name
-	}
-	set := ""
-	if len(props) > 0 {
-		set = " SET n += " + cypherMap(props)
-	}
-	update, err := s.cypherSQL(fmt.Sprintf(`MATCH (n:%s) WHERE n.id = %s%s RETURN 1`,
-		n.Label, cypherQuote(n.ID), set), `v agtype`)
-	if err != nil {
-		return nodeStmts{}, err
-	}
-	create, err := s.cypherSQL(fmt.Sprintf(`CREATE (n:%s {id: %s})%s`,
-		n.Label, cypherQuote(n.ID), set), `v agtype`)
-	if err != nil {
-		return nodeStmts{}, err
-	}
-	return nodeStmts{update: update, create: create}, nil
-}
-
-// edgeStmts is the upsert of one relationship. keep, set only for an inferred edge, runs
-// first and returns a row when a stated edge is already there: a guess never replaces a
-// fact (graph.Supersedes), so it only refreshes the stamp and the upsert is skipped.
-type edgeStmts struct{ keep, upsert string }
-
-// landEdge runs one edge's statements and reports whether the edge is in the graph:
-// written, or kept because a stated one was already there.
-func landEdge(ctx context.Context, tx *sql.Tx, q edgeStmts) (bool, error) {
-	if q.keep != "" {
-		if kept, err := execReturnsRow(ctx, tx, q.keep); err != nil || kept {
-			return kept, err
-		}
-	}
-	return execReturnsRow(ctx, tx, q.upsert)
-}
-
-// edgeSQL renders the upsert of one relationship. It RETURNs a row only when both
-// endpoints matched, which is how the caller tells a landed edge from a waiting one.
-// Endpoints are matched with WHERE for the same reason as in nodeSQL.
-//
-// `SET e +=` merges properties, so a stated edge also REMOVEs the labels an earlier
-// guess on the same edge left: without that, a fact written over a guess kept saying
-// it was one.
-func (s *Store) edgeSQL(e ontology.Edge) (edgeStmts, error) {
-	if !ontology.IsValidEdgeType(e.Type) {
-		return edgeStmts{}, fmt.Errorf("refusing to upsert edge with unknown type %q", e.Type)
-	}
-	// Native agtype edge properties, consistent with nodes: `p` (clamped) plus any
-	// edge attributes, so they're queryable too (e.g. the privesc `primitives`).
-	props := make(map[string]any, len(e.Properties)+1)
-	for k, v := range e.Properties {
-		props[k] = v
-	}
-	props["p"] = clampProb(e.ExploitProbability)
-	var q edgeStmts
-	clearGuess := fmt.Sprintf(` REMOVE e.%s, e.%s`, ontology.PropResolutionMethod, ontology.PropResolutionConfidence)
-	if graph.Inferred(e) {
-		clearGuess = ""
-		stamp := ""
-		if ls, ok := graph.LastSeen(e.Properties); ok {
-			stamp = fmt.Sprintf(` SET e.%s = %d`, ontology.PropLastSeen, ls)
-		}
-		keep, err := s.cypherSQL(fmt.Sprintf(
-			`MATCH (a)-[e:%s]->(b) WHERE a.id = %s AND b.id = %s AND e.%s IS NULL%s RETURN 1`,
-			e.Type, cypherQuote(e.From), cypherQuote(e.To), ontology.PropResolutionMethod, stamp), `v agtype`)
-		if err != nil {
-			return edgeStmts{}, err
-		}
-		q.keep = keep
-	}
-	upsert, err := s.cypherSQL(fmt.Sprintf(
-		`MATCH (a), (b) WHERE a.id = %s AND b.id = %s MERGE (a)-[e:%s]->(b) SET e += %s%s RETURN 1`,
-		cypherQuote(e.From), cypherQuote(e.To), e.Type, cypherMap(props), clearGuess), `v agtype`)
-	if err != nil {
-		return edgeStmts{}, err
-	}
-	q.upsert = upsert
-	return q, nil
-}
-
-// execReturnsRow runs q and reports whether it produced at least one row.
-func execReturnsRow(ctx context.Context, tx *sql.Tx, q string) (bool, error) {
-	rows, err := tx.QueryContext(ctx, q)
-	if err != nil {
-		return false, err
-	}
-	defer rows.Close()
-	got := rows.Next()
-	if err := rows.Err(); err != nil {
-		return false, err
-	}
-	return got, nil
 }
 
 // graphWriteLockClass namespaces the per-graph write lock. It uses the two-key form of
@@ -508,37 +410,38 @@ func (s *Store) preparePending(ctx context.Context) error {
 	return err
 }
 
-// landParked retries the parked edges naming any of these nodes, and drops edges parked
-// longer than graph.PendingEdgeTTL. An edge that still cannot land is parked again with
-// its original time, so an unrelated node arriving does not keep it alive.
-func (s *Store) landParked(ctx context.Context, tx *sql.Tx, nodes []ontology.Node) error {
+// takeParked takes off the parked-edge table the edges naming any of these nodes, for the
+// write to try again, and drops edges parked longer than graph.PendingEdgeTTL. Each one
+// keeps its parking time (heldEdge.at): one that still cannot land is parked again with
+// it, so an unrelated node arriving does not keep it alive.
+func (s *Store) takeParked(ctx context.Context, tx *sql.Tx, nodes []ontology.Node) ([]heldEdge, error) {
 	t := s.pendingRef()
 	// #nosec G202 -- t is two quoted identifiers built from a validated graph name
 	expired, err := tx.QueryContext(ctx, `DELETE FROM `+t+` WHERE parked_at < now() - make_interval(secs => $1)
 		RETURNING edge_type, from_id, to_id`, graph.PendingEdgeTTL.Seconds())
 	if err != nil {
-		return fmt.Errorf("expire parked edges: %w", err)
+		return nil, fmt.Errorf("expire parked edges: %w", err)
 	}
 	var gone []elemKey
 	for expired.Next() {
 		var k elemKey
 		if err := expired.Scan(&k.a, &k.b, &k.c); err != nil {
 			expired.Close()
-			return err
+			return nil, err
 		}
 		k.kind = "e"
 		gone = append(gone, k)
 	}
 	expired.Close()
 	if err := expired.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	// An edge that waited out the TTL is gone for good; so is the record of who sent it.
 	if err := s.forgetOrigins(ctx, tx, gone); err != nil {
-		return err
+		return nil, err
 	}
 	if len(nodes) == 0 {
-		return nil
+		return nil, nil
 	}
 	ids := make([]string, len(nodes))
 	for i, n := range nodes {
@@ -548,46 +451,26 @@ func (s *Store) landParked(ctx context.Context, tx *sql.Tx, nodes []ontology.Nod
 	rows, err := tx.QueryContext(ctx, `DELETE FROM `+t+` WHERE from_id = ANY($1) OR to_id = ANY($1)
 		RETURNING edge_type, from_id, to_id, p, props, parked_at`, pq.Array(ids))
 	if err != nil {
-		return fmt.Errorf("take parked edges: %w", err)
+		return nil, fmt.Errorf("take parked edges: %w", err)
 	}
-	type taken struct {
-		edge ontology.Edge
-		at   time.Time
-	}
-	var retry []taken
+	defer rows.Close()
+	var out []heldEdge
 	for rows.Next() {
 		var e ontology.Edge
 		var typ, props string
 		var at time.Time
 		if err := rows.Scan(&typ, &e.From, &e.To, &e.ExploitProbability, &props, &at); err != nil {
-			rows.Close()
-			return err
+			return nil, err
 		}
 		e.Type = ontology.EdgeType(typ)
 		e.Properties = decodeParkedProps(props)
-		retry = append(retry, taken{e, at})
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for _, r := range retry {
-		q, err := s.edgeSQL(r.edge)
+		h, err := prepareEdge(e, &at)
 		if err != nil {
 			continue // only valid edges are ever parked; nothing to retry otherwise
 		}
-		landed, err := landEdge(ctx, tx, q)
-		if err != nil {
-			return err
-		}
-		if !landed {
-			at := r.at
-			if err := s.parkEdge(ctx, tx, r.edge, &at); err != nil {
-				return err
-			}
-		}
+		out = append(out, h)
 	}
-	return nil
+	return out, rows.Err()
 }
 
 // parkEdge stores an edge to wait for its endpoint. A nil at means now: the edge was
@@ -675,18 +558,29 @@ func (s *Store) lockForWrite(ctx context.Context, tx *sql.Tx) error {
 
 func (s *Store) Snapshot(ctx context.Context) (graph.Snapshot, error) {
 	var snap graph.Snapshot
+	err := s.withAGE(ctx, func(tx *sql.Tx) error {
+		var err error
+		snap, err = s.readGraph(ctx, tx)
+		return err
+	})
+	return snap, err
+}
+
+// readGraph reads every node and every edge, in the caller's transaction.
+func (s *Store) readGraph(ctx context.Context, tx *sql.Tx) (graph.Snapshot, error) {
+	var snap graph.Snapshot
 	nodeQ, err := s.cypherSQL(`MATCH (n) RETURN n.id, label(n), n.name, properties(n)`,
-		`id agtype, label agtype, name agtype, props agtype`)
+		`id agtype, label agtype, name agtype, props agtype`, nil)
 	if err != nil {
 		return snap, err
 	}
 	edgeQ, err := s.cypherSQL(`MATCH (a)-[e]->(b) RETURN type(e), a.id, b.id, properties(e)`,
-		`etype agtype, src agtype, dst agtype, props agtype`)
+		`etype agtype, src agtype, dst agtype, props agtype`, nil)
 	if err != nil {
 		return snap, err
 	}
-	err = s.withAGE(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, nodeQ)
+	err = func() error {
+		rows, err := tx.QueryContext(ctx, nodeQ.sql, nodeQ.args()...)
 		if err != nil {
 			return fmt.Errorf("query nodes: %w", err)
 		}
@@ -710,7 +604,7 @@ func (s *Store) Snapshot(ctx context.Context) (graph.Snapshot, error) {
 		}
 		rows.Close()
 
-		erows, err := tx.QueryContext(ctx, edgeQ)
+		erows, err := tx.QueryContext(ctx, edgeQ.sql, edgeQ.args()...)
 		if err != nil {
 			return fmt.Errorf("query edges: %w", err)
 		}
@@ -730,7 +624,7 @@ func (s *Store) Snapshot(ctx context.Context) (graph.Snapshot, error) {
 			})
 		}
 		return erows.Err()
-	})
+	}()
 	return snap, err
 }
 
@@ -742,20 +636,19 @@ func (s *Store) Snapshot(ctx context.Context) (graph.Snapshot, error) {
 // Cypher) - they predate stamping and are already in the consumer's full snapshot.
 func (s *Store) SnapshotSince(ctx context.Context, since int64) (graph.Delta, error) {
 	var d graph.Delta
-	nodeQ, err := s.cypherSQL(
-		fmt.Sprintf(`MATCH (n) WHERE n.last_seen >= %d RETURN n.id, label(n), n.name, properties(n)`, since),
-		`id agtype, label agtype, name agtype, props agtype`)
+	b := bindings{"since": since}
+	nodeQ, err := s.cypherSQL(`MATCH (n) WHERE n.last_seen >= $since RETURN n.id, label(n), n.name, properties(n)`,
+		`id agtype, label agtype, name agtype, props agtype`, b)
 	if err != nil {
 		return d, err
 	}
-	edgeQ, err := s.cypherSQL(
-		fmt.Sprintf(`MATCH (a)-[e]->(b) WHERE e.last_seen >= %d RETURN type(e), a.id, b.id, properties(e)`, since),
-		`etype agtype, src agtype, dst agtype, props agtype`)
+	edgeQ, err := s.cypherSQL(`MATCH (a)-[e]->(b) WHERE e.last_seen >= $since RETURN type(e), a.id, b.id, properties(e)`,
+		`etype agtype, src agtype, dst agtype, props agtype`, b)
 	if err != nil {
 		return d, err
 	}
 	err = s.withAGE(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, nodeQ)
+		rows, err := tx.QueryContext(ctx, nodeQ.sql, nodeQ.args()...)
 		if err != nil {
 			return fmt.Errorf("query nodes: %w", err)
 		}
@@ -779,7 +672,7 @@ func (s *Store) SnapshotSince(ctx context.Context, since int64) (graph.Delta, er
 		}
 		rows.Close()
 
-		erows, err := tx.QueryContext(ctx, edgeQ)
+		erows, err := tx.QueryContext(ctx, edgeQ.sql, edgeQ.args()...)
 		if err != nil {
 			return fmt.Errorf("query edges: %w", err)
 		}
@@ -849,13 +742,16 @@ func (s *Store) CriticalPaths(ctx context.Context, maxHops int) ([]graph.RawPath
 	if maxHops > 32 {
 		maxHops = 32 // keep variable-length enumeration bounded
 	}
+	// The bounds are integers in places Cypher takes no parameter: the length of a
+	// variable-length pattern and LIMIT. Both are ints in Go, so only digits can reach
+	// the text.
 	inner := fmt.Sprintf(
 		`MATCH p=(a)-[*1..%d]->(b) `+
 			// The network verdict, where there is one, decides exposure (ontology.Node.InternetExposed).
 			`WHERE (coalesce(a.network_exposed, a.internet_exposed) = true OR a.credential_exposed = true OR a.public_access = true) `+
 			`AND b.crown_jewel = true AND id(a) <> id(b) `+
 			`RETURN nodes(p), relationships(p) LIMIT %d`, maxHops, maxPathsReturned)
-	q, err := s.cypherSQL(inner, `ns agtype, rs agtype`)
+	q, err := s.cypherSQL(inner, `ns agtype, rs agtype`, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -865,7 +761,7 @@ func (s *Store) CriticalPaths(ctx context.Context, maxHops int) ([]graph.RawPath
 		if _, err := tx.ExecContext(ctx, "SET LOCAL statement_timeout = "+pathStatementTimeoutMs); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, q)
+		rows, err := tx.QueryContext(ctx, q.sql, q.args()...)
 		if err != nil {
 			return err
 		}
@@ -891,40 +787,31 @@ func (s *Store) CriticalPaths(ctx context.Context, maxHops int) ([]graph.RawPath
 	return out, err
 }
 
-// Prune deletes nodes and edges whose last_seen stamp predates the cutoff,
-// removing assets that fell out of the source feeds before they accrue into
-// phantom attack paths. A missing last_seen is null in Cypher and `null < cutoff`
-// is null (not true), so un-stamped elements are left alone. Deleting a node also
-// detaches it (DETACH DELETE), so its edges go with it.
+// Prune deletes nodes and edges whose last_seen stamp predates the cutoff, removing
+// assets that fell out of the source feeds before they accrue into phantom attack paths.
+// A missing last_seen is null, and `null < cutoff` is not true, so un-stamped elements are
+// left alone. A deleted node takes its edges with it, as DETACH DELETE did.
+//
+// It deletes with SQL, through the tables every label inherits from. A Cypher DELETE finds
+// each row it removes by scanning that row's label table (cypher_delete.c), so pruning k
+// elements cost k passes over the table; here every table is read once.
 func (s *Store) Prune(ctx context.Context, before time.Time) (graph.PruneStats, error) {
-	cutoff := before.Unix() // an int64 - safe to inline, no injection surface
-
-	countNodes, err := s.cypherSQL(
-		fmt.Sprintf("MATCH (n) WHERE n.last_seen < %d RETURN count(n)", cutoff), `c agtype`)
-	if err != nil {
-		return graph.PruneStats{}, err
-	}
-	countEdges, err := s.cypherSQL(
-		fmt.Sprintf("MATCH ()-[e]->() WHERE e.last_seen < %d RETURN count(e)", cutoff), `c agtype`)
-	if err != nil {
-		return graph.PruneStats{}, err
-	}
-	delEdges, err := s.cypherSQL(
-		fmt.Sprintf("MATCH ()-[e]->() WHERE e.last_seen < %d DELETE e", cutoff), `a agtype`)
-	if err != nil {
-		return graph.PruneStats{}, err
-	}
-	delNodes, err := s.cypherSQL(
-		fmt.Sprintf("MATCH (n) WHERE n.last_seen < %d DETACH DELETE n", cutoff), `a agtype`)
-	if err != nil {
-		return graph.PruneStats{}, err
-	}
-
 	if err := s.prepareProvenance(ctx); err != nil {
 		return graph.PruneStats{}, err
 	}
+	if err := s.prepareVersion(ctx); err != nil {
+		return graph.PruneStats{}, err
+	}
+	// The cutoff is compared as an agtype integer, as the Cypher `n.last_seen < $cutoff`
+	// compared it: the same operator, so a float stamp and an integer one compare by value.
+	cutoff := strconv.FormatInt(before.Unix(), 10)
+	vertices, edges := s.labelRef("_ag_label_vertex"), s.labelRef("_ag_label_edge")
+	stale := func(alias string) string {
+		return `agtype_access_operator(` + alias + `.properties, '"last_seen"'::agtype) < $1::text::agtype`
+	}
+	staleNodes := `SELECT v.id FROM ` + vertices + ` v WHERE ` + stale("v")
 	var stats graph.PruneStats
-	err = s.withAGE(ctx, func(tx *sql.Tx) error {
+	err := s.withAGE(ctx, func(tx *sql.Tx) error {
 		// Under the write lock, so a prune never interleaves with an event that is
 		// writing an edge to a node this is deleting.
 		if err := s.lockForWrite(ctx, tx); err != nil {
@@ -935,44 +822,38 @@ func (s *Store) Prune(ctx context.Context, before time.Time) (graph.PruneStats, 
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+s.provRef()+` WHERE seen_at < $1`, before); err != nil {
 			return fmt.Errorf("prune provenance: %w", err)
 		}
-		// Count what's stale before deleting (DETACH DELETE removes a node's
-		// remaining edges silently; the edge count captures edges stale in their
-		// own right). Then delete edges, then nodes.
-		if stats.Nodes, err = scanCount(ctx, tx, countNodes); err != nil {
-			return err
-		}
-		if stats.Edges, err = scanCount(ctx, tx, countEdges); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, delEdges); err != nil {
+		// Edges stale in their own right are counted; a stale node's other edges go with
+		// it uncounted, as DETACH DELETE removed them.
+		// #nosec G202 -- the table references are quoted identifiers built from a validated graph name
+		res, err := tx.ExecContext(ctx, `DELETE FROM `+edges+` e WHERE `+stale("e"), cutoff)
+		if err != nil {
 			return fmt.Errorf("prune edges: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, delNodes); err != nil {
+		n, _ := res.RowsAffected()
+		stats.Edges = int(n)
+		// #nosec G202 -- as above
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+edges+` e
+			WHERE e.start_id IN (`+staleNodes+`) OR e.end_id IN (`+staleNodes+`)`, cutoff); err != nil {
+			return fmt.Errorf("prune edges of stale nodes: %w", err)
+		}
+		// #nosec G202 -- as above
+		if res, err = tx.ExecContext(ctx, `DELETE FROM `+vertices+` v WHERE `+stale("v"), cutoff); err != nil {
 			return fmt.Errorf("prune nodes: %w", err)
 		}
-		if stats.Nodes+stats.Edges > 0 {
-			return s.bumpRemovals(ctx, tx)
+		n, _ = res.RowsAffected()
+		stats.Nodes = int(n)
+		if stats.Nodes+stats.Edges == 0 {
+			return nil
 		}
-		return nil
+		if err := s.bumpRemovals(ctx, tx); err != nil {
+			return err
+		}
+		return s.bumpVersion(ctx, tx)
 	})
 	if err != nil {
 		return graph.PruneStats{}, err
 	}
 	return stats, nil
-}
-
-// scanCount runs a Cypher `RETURN count(...)` query and reads the single agtype
-// integer it returns.
-func scanCount(ctx context.Context, tx *sql.Tx, query string) (int, error) {
-	var raw string
-	if err := tx.QueryRowContext(ctx, query).Scan(&raw); err != nil {
-		return 0, err
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil {
-		return 0, fmt.Errorf("parse count %q: %w", raw, err)
-	}
-	return n, nil
 }
 
 // stripAgtype removes AGE's `::vertex`/`::edge`/`::path` type annotations from an
@@ -1062,21 +943,16 @@ func parseRawPath(ns, rs string) (graph.RawPath, bool) {
 }
 
 // prepareLabels makes sure each label the write is about to use has its table and a
-// btree index on its `id` property, turning the per-upsert `MATCH {id: …}` from a
-// sequential scan into an index lookup. It runs once per label per process.
+// btree index on its `id` property, which is how the write finds a vertex (writeVertices)
+// and an edge finds its ends (resolveEnds). It runs once per label per process.
 //
 // It runs BEFORE the write, in a transaction of its own, and creates the label's table
-// if no vertex of it exists yet - AGE otherwise creates it on the first MERGE, too late
-// to index for the rest of the event. The first write of a label used to create the
-// index inside the same transaction, right after its first vertex; doing it after the
-// batch instead left a first 2,000-node event matching every vertex by sequential scan,
-// measured slower than the per-element writes it replaced. And a failed statement
-// aborts the transaction it is in, so an index that failed inside the write took the
-// write down with it.
+// if no vertex of it exists yet: the write inserts into it. Done after the batch instead,
+// a first 2,000-node event matched every vertex by sequential scan.
 //
-// Best-effort: a failure is logged and left to retry on the next write, which still
-// succeeds without the index.
-func (s *Store) prepareLabels(ctx context.Context, labels map[ontology.Label]bool) {
+// A failure fails the write. The Cypher write it replaces created a missing table itself
+// and could go on without the index; an INSERT into a table that is not there cannot.
+func (s *Store) prepareLabels(ctx context.Context, labels map[ontology.Label]bool) error {
 	for label := range labels {
 		if _, done := s.indexed.Load(label); done {
 			continue
@@ -1104,12 +980,49 @@ func (s *Store) prepareLabels(ctx context.Context, labels map[ontology.Label]boo
 			return err
 		})
 		if err != nil {
-			slog.Warn("age: could not index a label; writes to it will scan until a later write succeeds",
-				"graph", s.graph, "label", label, "err", err)
-			continue
+			return fmt.Errorf("age: label %s: %w", label, err)
 		}
 		s.indexed.Store(label, true)
 	}
+	return nil
+}
+
+// prepareEdgeTypes is prepareLabels for edge types: each type's table, and a btree index
+// on its graphid, which is how the write updates an edge it found by its ends. AGE indexes
+// an edge table's two ends and not its id, so without it every update scanned the table.
+func (s *Store) prepareEdgeTypes(ctx context.Context, types map[ontology.EdgeType]bool) error {
+	for typ := range types {
+		if _, done := s.edgeTables.Load(typ); done {
+			continue
+		}
+		err := s.withAGE(ctx, func(tx *sql.Tx) error {
+			if err := s.lockForWrite(ctx, tx); err != nil {
+				return err
+			}
+			return s.createEdgeType(ctx, tx, typ)
+		})
+		if err != nil {
+			return fmt.Errorf("age: edge type %s: %w", typ, err)
+		}
+		s.edgeTables.Store(typ, true)
+	}
+	return nil
+}
+
+// createEdgeType creates an edge type's table and graphid index if they are not there, in
+// tx, which holds the write lock.
+func (s *Store) createEdgeType(ctx context.Context, tx *sql.Tx, typ ontology.EdgeType) error {
+	const createLabel = `SELECT create_elabel($1, $2) WHERE NOT EXISTS (
+		SELECT 1 FROM ag_catalog.ag_label l JOIN ag_catalog.ag_graph g ON l.graph = g.graphid
+		WHERE g.name = $3 AND l.name = $4)`
+	if _, err := tx.ExecContext(ctx, createLabel, s.graph, string(typ), s.graph, string(typ)); err != nil {
+		return fmt.Errorf("create edge label: %w", err)
+	}
+	idx := sanitizeIdent(fmt.Sprintf("%s_%s_gid_idx", s.graph, strings.ToLower(string(typ))))
+	// #nosec G201 -- an index name made of [a-z0-9_] and two quoted, validated identifiers
+	_, err := tx.ExecContext(ctx, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s ON %s USING btree (id)`,
+		pq.QuoteIdentifier(idx), s.labelRef(string(typ))))
+	return err
 }
 
 // resolveLoadMode works out, once per store, whether this server needs an explicit
@@ -1205,20 +1118,55 @@ func (s *Store) withAGE(ctx context.Context, fn func(*sql.Tx) error) error {
 
 // ── safe-SQL helpers ────────────────────────────────────────────────
 
-// cypherSQL wraps a Cypher body in a cypher() call against this store's graph,
-// using a randomized dollar-quote tag the body provably cannot contain.
-func (s *Store) cypherSQL(inner, asSpec string) (string, error) {
-	tag, err := dollarTag(inner)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("SELECT * FROM cypher('%s', %s %s %s) AS (%s)",
-		s.graph, tag, inner, tag, asSpec), nil
+// cypherStmt is one cypher() call. Its SQL holds no value - only the fixed Cypher, the
+// property names, the ontology's labels and edge types and the validated graph name -
+// and params is the agtype map of the values, bound to $1.
+type cypherStmt struct {
+	sql    string
+	params string // empty when the statement binds nothing
 }
 
-// dollarTag returns a `$pg<rand>$` Postgres dollar-quote tag that does not occur
-// in body, so body can never terminate the quoted literal early.
+// args are the arguments to run the statement with.
+func (q cypherStmt) args() []any {
+	if q.params == "" {
+		return nil
+	}
+	return []any{q.params}
+}
+
+// bindings are the values one statement binds, under the names its Cypher refers to
+// them by ($id, $v3).
+type bindings map[string]any
+
+// cypherSQL wraps a Cypher body in a cypher() call against this store's graph, using a
+// randomized dollar-quote tag the body provably cannot contain, and binds b as the call's
+// parameter map. The body refers to every value by name; nothing in b is written into it.
+func (s *Store) cypherSQL(inner, asSpec string, b bindings) (cypherStmt, error) {
+	tag, err := dollarTag(inner)
+	if err != nil {
+		return cypherStmt{}, err
+	}
+	if len(b) == 0 {
+		return cypherStmt{sql: fmt.Sprintf("SELECT * FROM cypher('%s', %s %s %s) AS (%s)",
+			s.graph, tag, inner, tag, asSpec)}, nil
+	}
+	params, err := agtypeMap(b)
+	if err != nil {
+		return cypherStmt{}, err
+	}
+	return cypherStmt{sql: fmt.Sprintf("SELECT * FROM cypher('%s', %s %s %s, $1) AS (%s)",
+		s.graph, tag, inner, tag, asSpec), params: params}, nil
+}
+
+// dollarTag returns a Postgres dollar-quote tag that does not occur in body, so body can
+// never end the quoted text early. A body holds no value, so the fixed $pg$ almost always
+// fits, and the same statement keeps the same text. Should a body ever contain $pg$, a
+// random $pg<hex>$ is drawn.
 func dollarTag(body string) (string, error) {
+	const fixed = "$pg$"
+	if !strings.Contains(body, fixed) {
+		return fixed, nil
+	}
 	var b [9]byte
 	for i := 0; i < 5; i++ {
 		if _, err := rand.Read(b[:]); err != nil {
@@ -1232,64 +1180,76 @@ func dollarTag(body string) (string, error) {
 	return "", errors.New("age: could not generate a collision-free dollar-quote tag")
 }
 
-func cypherQuote(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `'`, `\'`)
-	return "'" + s + "'"
-}
-
-// cypherMap renders a property bag as a Cypher map literal with backtick-quoted
-// keys (safe for any key, e.g. "repo-slug/x") and typed values. Keys are sorted
-// for deterministic output.
-func cypherMap(m map[string]any) string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
+// agtypeMap writes the bindings as the agtype map cypher() is passed: JSON, keys sorted,
+// each value written by agtypeValue.
+func agtypeMap(b bindings) (string, error) {
+	names := make([]string, 0, len(b))
+	for k := range b {
+		names = append(names, k)
 	}
-	sort.Strings(keys)
-	var b strings.Builder
-	b.WriteByte('{')
-	for i, k := range keys {
+	sort.Strings(names)
+	var sb strings.Builder
+	sb.WriteByte('{')
+	for i, k := range names {
 		if i > 0 {
-			b.WriteByte(',')
+			sb.WriteByte(',')
 		}
-		b.WriteByte('`')
-		b.WriteString(strings.ReplaceAll(k, "`", "``"))
-		b.WriteString("`:")
-		b.WriteString(cypherValue(m[k]))
+		v, err := agtypeValue(b[k])
+		if err != nil {
+			return "", fmt.Errorf("age: binding %s: %w", k, err)
+		}
+		sb.WriteString(jsonString(k))
+		sb.WriteByte(':')
+		sb.WriteString(v)
 	}
-	b.WriteByte('}')
-	return b.String()
+	sb.WriteByte('}')
+	return sb.String(), nil
 }
 
-func cypherValue(v any) string {
+// jsonNumber is a number as JSON writes one, which is how agtype reads one too.
+var jsonNumber = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$`)
+
+// agtypeValue writes one value as agtype text by the rules the values inlined into the
+// Cypher used to follow, so what is stored keeps the type it always had: an integer stays
+// an integer, a float a float - 1.7e+09, where json.Marshal would write 1700000000 and
+// agtype would read an integer - and a list or a map is stored as its JSON text.
+func agtypeValue(v any) (string, error) {
 	switch x := v.(type) {
 	case nil:
-		return "null"
+		return "null", nil
 	case bool:
-		if x {
-			return "true"
-		}
-		return "false"
+		return strconv.FormatBool(x), nil
 	case string:
-		return cypherQuote(x)
+		return jsonString(x), nil
 	case float64:
-		return strconv.FormatFloat(x, 'g', -1, 64)
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return "", fmt.Errorf("%v is not a number the graph can store", x)
+		}
+		return strconv.FormatFloat(x, 'g', -1, 64), nil
 	case int:
-		return strconv.Itoa(x)
+		return strconv.Itoa(x), nil
 	case int64:
-		return strconv.FormatInt(x, 10)
+		return strconv.FormatInt(x, 10), nil
 	case json.Number:
-		return x.String()
+		if !jsonNumber.MatchString(x.String()) {
+			return "", fmt.Errorf("%q is not a number", x.String())
+		}
+		return x.String(), nil
 	default:
-		// Arrays/maps/anything exotic: store as a JSON string - safe and
-		// round-trippable as text (lossy on the original type, but rare here).
+		// Arrays, maps and anything exotic: stored as their JSON text - round-trippable
+		// as text, if lossy on the original type, and rare here.
 		b, err := json.Marshal(x)
 		if err != nil {
-			return "''"
+			return jsonString(""), nil
 		}
-		return cypherQuote(string(b))
+		return jsonString(string(b)), nil
 	}
+}
+
+// jsonString writes s as a JSON string.
+func jsonString(s string) string {
+	b, _ := json.Marshal(s) // a string always marshals
+	return string(b)
 }
 
 // nativeProps parses an agtype properties() map and drops the reserved
@@ -1375,14 +1335,4 @@ func agString(raw string) string {
 		}
 	}
 	return strings.Trim(raw, `"`)
-}
-
-func clampProb(p float64) float64 {
-	if p <= 0 {
-		return 0.01 // avoid log(0) downstream; unknown edges are still traversable
-	}
-	if p > 1 {
-		return 1
-	}
-	return p
 }

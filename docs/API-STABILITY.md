@@ -18,7 +18,8 @@ can build on it and know what a version bump means.
 
 ## The stable surface
 
-1. **GraphQL query API** (`POST /graphql`). The contract is frozen in
+1. **GraphQL query API** (`POST /graphql`, a JSON body sent as `application/json`; a
+   `GET` with the query in the URL is read too). The contract is frozen in
    [`docs/api/schema.graphql`](api/schema.graphql). Adding a type, a field, or an
    *optional* argument is backward-compatible (**minor**). Removing or renaming a field,
    removing an enum value, making an argument required, or narrowing a return type is
@@ -42,8 +43,9 @@ can build on it and know what a version bump means.
    renaming or removing a variable, or changing a default in a way that alters behavior, is
    breaking.
 5. **CLI.** The subcommands `perspectivegraph help` lists, and their documented flags:
-   `gate`, `ingest`, `redteam`, `mcp`, `awscollect`, `verify-audit` (`<file>` or
-   `-postgres`), `healthz`, `importverdicts`, `ingestreal`, `andprobe`, `genload`,
+   `gate`, `ingest`, `redteam`, `mcp`, `awscollect`, `verify-audit` (`<file>`, or
+   `-postgres` and `-tenant`), `seal-stores` (`-dry-run`), `copy-graph` (`-tenant`, `-all`,
+   `-dry-run`), `healthz`, `importverdicts`, `ingestreal`, `andprobe`, `genload`,
    `genverdicts`, `version` and `help`. For `gate` the **exit code** is part of it,
    because a pipeline branches on nothing else: `0` clean, `1` blocked, `2` not
    analysed, `3` the gate itself failed. A new subcommand or flag is minor; removing or

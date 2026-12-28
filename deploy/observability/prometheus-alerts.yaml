@@ -5,14 +5,17 @@ groups:
   - name: perspectivegraph
     rules:
       - alert: PerspectiveGraphAnalyzerStalled
-        # The analyzer is what keeps attack paths current. No completed pass = stale posture.
-        expr: rate(perspectivegraph_analyzer_passes_total[15m]) == 0
+        # The analyzer is what keeps attack paths current. At each tick the replica holding a
+        # tenant counts it current - a pass, or a graph unchanged since the last one - so a
+        # tenant whose count stops on every replica is analysed by no one. Passes alone cannot
+        # say it: a steady graph is passed once an hour, and a replica holding no tenant never.
+        expr: sum by (tenant) (rate(perspectivegraph_analyzer_checks_total[15m])) == 0
         for: 15m
         labels:
           severity: critical
         annotations:
-          summary: Analyzer has not completed a pass in 15m
-          description: perspectivegraph_analyzer_passes_total is not increasing; the attack-path view is going stale.
+          summary: Tenant {{ $labels.tenant }} has not been analysed in 15m
+          description: perspectivegraph_analyzer_checks_total{tenant} is not increasing on any replica; the tenant's attack-path view is going stale. Check perspectivegraph_analyzer_tenants and the analyzer's logs on each replica.
 
       - alert: PerspectiveGraphAnalyzerPassSlow
         # p95 pass time creeping past a typical ANALYZER_INTERVAL means passes overlap.
@@ -22,12 +25,16 @@ groups:
           severity: warning
         annotations:
           summary: Analyzer p95 pass time is above 60s
-          description: Consider ANALYZER_WORKERS (parallel pathfinding) or ANALYZER_INCREMENTAL, or scale the graph store. See docs/SCALE.md.
+          description: Compare perspectivegraph_analyzer_risk_seconds (the simulation, most of a pass on a large graph) and perspectivegraph_analyzer_pathfind_seconds with the pass time - more cores for the backend (ANALYZER_WORKERS spreads both), ANALYZER_INCREMENTAL if the graph fetch dominates, or a longer ANALYZER_INTERVAL. See docs/SCALE.md.
 
       - alert: PerspectiveGraphConnectorFailing
-        # An agentless pull source erroring means its slice of the graph is not refreshed.
-        expr: increase(perspectivegraph_connector_runs_total{result="error"}[15m]) > 0
-        for: 15m
+        # An agentless pull source erroring means its slice of the graph is not refreshed. A
+        # connector runs once per CONNECTOR_INTERVAL, 15m by default, and both times below are
+        # two runs long: at one, the count went back to zero for a moment between two failed
+        # runs, and this never fired for a connector that failed at every run. If your interval
+        # is longer, set [30m] and for: 30m to twice yours.
+        expr: increase(perspectivegraph_connector_runs_total{result="error"}[30m]) > 0
+        for: 30m
         labels:
           severity: warning
         annotations:
@@ -54,7 +61,7 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: Elevated 401/403 rate on the API
+          summary: Many refused credentials on the API or ingest
           description: Possible credential stuffing or a misconfigured client; cross-check the audit log auth.deny events.
 
       - alert: PerspectiveGraphHTTPErrorRatio
@@ -64,7 +71,7 @@ groups:
           severity: warning
         annotations:
           summary: API 5xx error ratio above 5%
-          description: The backend is returning server errors; check its logs and the database/bus health.
+          description: The backend is returning server errors; check its logs and the database/bus health, and the identity provider if perspectivegraph_auth_denied_total{reason="unverified_credential"} is rising.
 
       - alert: PerspectiveGraphBusDisconnected
         # Reconnects are retried for ever, so a bus that never comes back does not end the
@@ -90,11 +97,39 @@ groups:
           description: perspectivegraph_graph_pending_edges has grown for 6h. Find the feed that names the missing assets, or add the scan that describes them.
 
       - alert: PerspectiveGraphDeadLettering
-        # Poison events dropped after the redelivery cap point at a persistent bad feed.
-        expr: increase(perspectivegraph_broker_dead_lettered_total[15m]) > 0
-        for: 15m
+        # Poison events dropped after the redelivery cap point at a persistent bad feed. As
+        # above, both times are twice as long as the wait between two of them, here for a
+        # cluster's dump sent every 30 minutes (docs/manual/connect-your-own.md). If a source
+        # comes less often, sent by you or read by a connector, set [1h] and for: 1h to twice
+        # its interval. Any replica may drop the next one, so they are added up.
+        expr: sum(increase(perspectivegraph_broker_dead_lettered_total[1h])) > 0
+        for: 1h
         labels:
           severity: warning
         annotations:
           summary: Events are being dead-lettered
           description: perspectivegraph_broker_dead_lettered_total is increasing; a source keeps emitting events that never land.
+
+      - alert: PerspectiveGraphAuditWriteFailures
+        # An audit record not written whole is an action the trail does not hold. A tombstone
+        # keeps who did what; a lost record keeps nothing - on file, the chain names the gap
+        # once the log writes again (audit.gap). A full disk under AUDIT_LOG_PATH, or a
+        # governance database that is down or not keeping up.
+        expr: increase(perspectivegraph_audit_write_failures_total[15m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: Audit records are not being written ({{ $labels.backend }}, {{ $labels.outcome }})
+          description: perspectivegraph_audit_write_failures_total is increasing, so actions are going unaudited. Check the disk under AUDIT_LOG_PATH or the governance database, and the backend's "audit:" log lines.
+
+      - alert: PerspectiveGraphApacheAGEDeprecated
+        # Nothing is wrong yet. Apache AGE is deprecated since 1.44.0 and 2.0.0 removes it
+        # (docs/adr/0001-graph-storage.md), so a backend still keeping the graph there has to
+        # move it to plain tables before that upgrade. The alert ends when no replica reports
+        # AGE: the move is done.
+        expr: perspectivegraph_graph_store_info{backend="apache-age"} == 1
+        labels:
+          severity: info
+        annotations:
+          summary: Backend {{ $labels.instance }} keeps the graph in Apache AGE, which 2.0.0 removes
+          description: Before upgrading to 2.0.0, stop every replica, copy the graph into plain tables with `perspectivegraph copy-graph -all` and start them with GRAPH_STORE=tables (Helm graph.store). docs/UPGRADING.md, under 1.44.0, has the procedure.

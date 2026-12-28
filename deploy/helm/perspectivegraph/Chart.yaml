@@ -5,8 +5,8 @@ name: perspectivegraph
 # the colon inside it would otherwise end the scalar.
 description: 'Attack-path analysis in the pull request: from internet exposure, through too much privilege, to a sensitive asset.'
 type: application
-version: 1.39.2 # x-release-please-version
-appVersion: "1.39.2" # x-release-please-version
+version: 1.44.1 # x-release-please-version
+appVersion: "1.44.1" # x-release-please-version
 # The floor is policy/v1 PodDisruptionBudget, which went GA in 1.21; everything else
 # here (networking.k8s.io/v1, seccompProfile, topologySpreadConstraints) is older.
 #
@@ -47,21 +47,23 @@ maintainers:
 #
 # What did change is the two images that carried the findings. The bundled database was
 # `apache/age`, whose Debian base held fourteen criticals with no fix available for
-# thirteen of them; it is now built here from Alpine (deploy/postgres/Dockerfile). NATS
-# moved from -alpine to -scratch. Both are rebuilt with every release, which is what keeps
-# them clean rather than merely clean today.
+# thirteen of them; it is now built here from Alpine (deploy/postgres/Dockerfile), and
+# rebuilt with every release, which is what keeps it clean rather than merely clean today.
+# NATS moved from -alpine to -scratch, but it is still upstream's image, pinned by digest:
+# a finding in it leaves the report beside the chart only when Dependabot has moved the
+# pin and a release carries the new one (RELEASES.md).
 annotations:
   artifacthub.io/category: security
   artifacthub.io/license: Apache-2.0
   artifacthub.io/images: |
     - name: backend
-      image: ghcr.io/luiacuaniello/perspectivegraph:v1.39.2 # x-release-please-version
+      image: ghcr.io/luiacuaniello/perspectivegraph:v1.44.1 # x-release-please-version
     - name: dashboard
-      image: ghcr.io/luiacuaniello/perspectivegraph-dashboard:v1.39.2 # x-release-please-version
+      image: ghcr.io/luiacuaniello/perspectivegraph-dashboard:v1.44.1 # x-release-please-version
     - name: postgres-age
-      image: ghcr.io/luiacuaniello/perspectivegraph-postgres:v1.39.2 # x-release-please-version
+      image: ghcr.io/luiacuaniello/perspectivegraph-postgres:v1.44.1 # x-release-please-version
     - name: nats
-      image: nats:2.15.1-scratch@sha256:3af42719041e578167e4f14c67a01d2fdc3c2ee4a228ca8315c6c0e18e15fdac
+      image: nats:2.15.4-scratch@sha256:0991889c3f87631b510ecdf0cd0a93cc119bd4107c07f992419a1bd9349c6f7f
     - name: governance-init
       image: busybox:1.37@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028
   artifacthub.io/links: |

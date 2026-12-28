@@ -6,6 +6,7 @@ import { isProvisional, PROVISIONAL_BELOW } from "./accuracyVerdict";
 import { StatusPill, TargetIcon, NodeName } from "./routeChannelViews";
 import { riskBandNote, shareRound } from "./todayNumbers";
 import { ZapIcon } from "./icons";
+import AttackTechniques from "./AttackTechniques";
 
 // Today is the decision surface. The old overview opened with a tutorial, then a
 // saturated "100%" that can never move, and buried the product's best sentence -
@@ -92,6 +93,7 @@ export default function TodayView({
           <AccuracyCard calibration={calibration} onOpen={onOpenAccuracy} />
           {calibration?.detection && calibration.detection.tested > 0 && <DetectionCard detection={calibration.detection} />}
           {violations.length > 0 && <ViolationCard count={violations.length} violations={violations} />}
+          <AttackTechniques paths={paths} openRoutes={posture.activePaths} />
         </div>
       </div>
 
@@ -452,6 +454,9 @@ function AccuracyCard({ calibration, onOpen }: { calibration?: Calibration; onOp
   // the direction is stated as a lean. The card used to headline "Underconfident" on
   // fourteen outcomes while the page it links to could not back it.
   const provisional = isProvisional(calibration);
+  // A lean needs a direction. Under 8 outcomes the backend gives none, only
+  // "insufficient-data", and the card read "leaning insufficient data".
+  const lean = verdict === "insufficient-data" ? "" : `leaning ${verdict.replace(/-/g, " ")} · `;
   // Neutral unless the verdict is uncertain: a calibration verdict is not "defended", so it
   // does not get the green that means that everywhere else.
   const tone =
@@ -473,7 +478,7 @@ function AccuracyCard({ calibration, onOpen }: { calibration?: Calibration; onOp
         {!has
           ? "no outcomes recorded yet · see how →"
           : provisional
-            ? `leaning ${verdict.replace(/-/g, " ")} · ${calibration!.samples} of ${PROVISIONAL_BELOW} tested routes · see how →`
+            ? `${lean}${calibration!.samples} of ${PROVISIONAL_BELOW} tested routes · see how →`
             : `measured against ${calibration!.samples} tested routes · see how →`}
       </div>
     </button>

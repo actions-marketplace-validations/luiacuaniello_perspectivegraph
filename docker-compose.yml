@@ -1,13 +1,16 @@
 # PerspectiveGraph stack.
 #
-#   docker compose up -d                          # infra only (Postgres+AGE, NATS)
+#   docker compose up -d                          # infra only (Postgres+AGE)
 #   docker compose --profile app up -d --build    # full stack incl. backend + dashboard
 #   docker compose --profile app --profile search up -d --build   # + OpenSearch
 #
+# The event bus runs inside the backend (NATS_EMBEDDED_DIR, below): there is no NATS
+# container, and nothing listens for it.
+#
 # Infra ports bind to 127.0.0.1 (loopback only) so a laptop demo never exposes
-# Postgres/NATS/OpenSearch to the LAN. Every service drops new privileges; the
+# Postgres/OpenSearch to the LAN. Every service drops new privileges; the
 # backend additionally runs read-only, non-root and with all capabilities
-# dropped (it's a static binary that writes nothing to disk).
+# dropped (it's a static binary; it writes only to its volume).
 
 # Shared hardening applied to every service.
 x-hardening: &hardening
@@ -36,7 +39,8 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - perspective-pgdata:/var/lib/postgresql/data
-      # Runs once on first boot to create + load the AGE graph.
+      # Runs once on first boot: loads Apache AGE and creates an empty AGE graph. A new
+      # install keeps its graph in plain tables, and leaves that one empty.
       - ./deploy/postgres/init-age.sql:/docker-entrypoint-initdb.d/init-age.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-perspective} -d ${POSTGRES_DB:-perspectivegraph}"]
@@ -44,35 +48,9 @@ services:
       timeout: 5s
       retries: 10
 
-  # ── Event bus: NATS JetStream ───────────────────────────────────────
-  nats:
-    <<: *hardening
-    # -scratch: the nats-server binary and nothing else. That removed twenty of this
-    # image's twenty-three findings, which were all in the Alpine userland it never used.
-    image: nats:2.15.1-scratch@sha256:3af42719041e578167e4f14c67a01d2fdc3c2ee4a228ca8315c6c0e18e15fdac
-    container_name: perspective-nats
-    command: ["-js", "-m", "8222"]
-    ports:
-      - "127.0.0.1:4222:4222"   # client
-      - "127.0.0.1:8222:8222"   # monitoring
-    # No healthcheck: Compose runs one INSIDE the container, and a scratch image has no
-    # wget and no shell to run it with. `nats-ready` below is the replacement - the same
-    # thing the Helm chart does with an initContainer, and busybox is already in this file
-    # and scans clean. Do not "restore" a healthcheck here without changing the image back.
-
-  # Waits for the broker, then exits. The backend gates on it completing rather than on a
-  # nats healthcheck, because the backend does not retry its first NATS connection: it
-  # returns an error and dies, and Compose would restart it into the same race.
-  nats-ready:
-    image: busybox:1.37@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028
-    command: ["sh", "-c", "until nc -z nats 4222; do sleep 1; done"]
-    depends_on:
-      nats:
-        condition: service_started
-    restart: "no"
-
   # One-shot: make the governance volume writable by the non-root backend (uid 65532),
-  # so file-backed persistence (VALIDATIONS_PATH etc.) survives restarts. Exits at once.
+  # so file-backed persistence (VALIDATIONS_PATH etc.) and the bus's stream survive
+  # restarts. Exits at once.
   gov-init:
     image: busybox:1.37@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028
     command: ["sh", "-c", "mkdir -p /govdata && chown -R 65532:65532 /govdata"]
@@ -99,8 +77,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      nats-ready:
-        condition: service_completed_successfully
       gov-init:
         condition: service_completed_successfully
     environment:
@@ -113,16 +89,22 @@ services:
       # this at a managed/external DB and set "require" (encrypt) or "verify-full"
       # (encrypt + verify cert) - the connection carries the attack map.
       POSTGRES_SSLMODE: ${POSTGRES_SSLMODE:-disable}
+      # auto: plain tables, unless Apache AGE (deprecated, gone in 2.0.0) holds the graph.
+      GRAPH_STORE: ${GRAPH_STORE:-auto}
       AGE_GRAPH_NAME: ${AGE_GRAPH_NAME:-perspective}
-      NATS_URL: ${NATS_URL:-nats://nats:4222}
-      # NATS transport security (off by default). For a TLS-enabled NATS use a
-      # tls:// NATS_URL and, for a private CA / mutual TLS, mount the PEMs and point
-      # these at them. In a service mesh leave them empty (the mesh wraps it).
+      # The bus runs inside the backend, keeping its stream on the backend's volume: no
+      # port, no NATS container, nothing to authenticate. To use a NATS server of your own
+      # instead, set NATS_URL to it and NATS_EMBEDDED_DIR= (empty) in .env - `-`, not `:-`,
+      # so that an empty value turns it off; with both set the backend refuses to start.
+      NATS_EMBEDDED_DIR: ${NATS_EMBEDDED_DIR-/var/lib/perspectivegraph/nats}
+      NATS_URL: ${NATS_URL-}
+      # NATS transport security, for a NATS of your own (off by default). For a
+      # TLS-enabled NATS use a tls:// NATS_URL and, for a private CA / mutual TLS, mount
+      # the PEMs and point these at them. In a service mesh leave them empty.
       NATS_TLS_CA: ${NATS_TLS_CA:-}
       NATS_TLS_CERT: ${NATS_TLS_CERT:-}
       NATS_TLS_KEY: ${NATS_TLS_KEY:-}
-      # Credentials for a NATS that requires them (the bundled one here does not; it is
-      # bound to localhost). See .env.example.
+      # Credentials for a NATS of your own that requires them. See .env.example.
       NATS_USER: ${NATS_USER:-}
       NATS_PASSWORD: ${NATS_PASSWORD:-}
       API_ADDR: ":8080"
@@ -204,9 +186,12 @@ services:
       # GOVERNANCE_BACKEND=postgres (oldest first, checkpointed so the rest still
       # verifies); the file-backed chain is rotated instead. e.g. 2160h = 90 days.
       AUDIT_RETENTION: ${AUDIT_RETENTION:-}
+      # A read repeated within this window is one audit record. Empty → 1m; 0 → every read.
+      AUDIT_READS_WINDOW: ${AUDIT_READS_WINDOW:-}
       # At-rest encryption + export signing (security hardening). Empty → plaintext
       # on disk / unsigned exports.
       STORE_ENCRYPTION_KEY: ${STORE_ENCRYPTION_KEY:-}
+      STORE_SEAL_EXISTING: ${STORE_SEAL_EXISTING:-}
       EXPORT_SIGNING_KEY: ${EXPORT_SIGNING_KEY:-}
       # Data hygiene: redact secret-looking values out of scanner output before the
       # store (default on).
@@ -264,6 +249,8 @@ services:
       # One role, or several comma-separated - one per account - to pull a
       # multi-account estate in a single pass. See .env.example.
       AWS_ROLE_ARN: ${AWS_ROLE_ARN:-}
+      # The same, under a name nothing but the engine reads. It wins.
+      AWS_CONNECTOR_ROLE_ARN: ${AWS_CONNECTOR_ROLE_ARN:-}
       AZURE_CONNECTOR_MODE: ${AZURE_CONNECTOR_MODE:-fixtures}
       AZURE_FIXTURES_DIR: ${AZURE_FIXTURES_DIR:-}
       # The Kubernetes connector reads the cluster the backend runs in, so under Compose
@@ -296,6 +283,15 @@ services:
       HF_TOKEN: ${HF_TOKEN:-}
       HF_MODEL: ${HF_MODEL:-}
       HF_BASE_URL: ${HF_BASE_URL:-}
+      # OpenTelemetry tracing over OTLP/HTTP. Empty endpoints → off. See .env.example.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+      OTEL_EXPORTER_OTLP_PROTOCOL: ${OTEL_EXPORTER_OTLP_PROTOCOL:-}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-}
+      OTEL_TRACES_SAMPLER: ${OTEL_TRACES_SAMPLER:-}
+      OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-}
+      OTEL_RESOURCE_ATTRIBUTES: ${OTEL_RESOURCE_ATTRIBUTES:-}
     ports:
       - "127.0.0.1:8080:8080"   # GraphQL API / BFF
       - "127.0.0.1:8081:8081"   # ingestion webhooks (for `make seed`)
@@ -308,6 +304,9 @@ services:
       context: ./frontend
     image: perspectivegraph-dashboard:local
     container_name: perspective-frontend
+    environment:
+      # The page calls it at the end of an SSO sign-in, so the page's policy must allow it.
+      OIDC_TOKEN_URL: ${OIDC_TOKEN_URL:-}
     depends_on:
       backend:
         condition: service_healthy
@@ -318,7 +317,7 @@ services:
   # ── Optional full-text index: OpenSearch ────────────────────────────
   opensearch:
     <<: *hardening
-    image: opensearchproject/opensearch:3.8.0@sha256:fafe3fc3587088674669235575aa166228c48bdb940294a8cdbbc1da75236a40
+    image: opensearchproject/opensearch:3.10.1@sha256:e4376b22e50c281676aba06a35eefcb28c6481d956ac751c71f2a4551eb4a108
     container_name: perspective-opensearch
     environment:
       - discovery.type=single-node
@@ -342,7 +341,7 @@ services:
   # Dev image/flags (start-dev, in-memory) - for local testing only, not production.
   keycloak:
     <<: *hardening
-    image: quay.io/keycloak/keycloak:26.8@sha256:a78d6b79572168cb25886b80a8b5b8d4ed4390743e3eecb810538683e209dd6b
+    image: quay.io/keycloak/keycloak:26.8@sha256:787cf57bff6f1b363a17e15bb87e08b9807159c67c22dc643cf794b740157504
     container_name: perspective-keycloak
     command: ["start-dev", "--import-realm", "--http-port=8080"]
     environment:

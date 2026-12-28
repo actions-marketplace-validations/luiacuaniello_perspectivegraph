@@ -122,7 +122,7 @@ func assertSweepContract(t *testing.T, s graph.Store) {
 
 	// The estate's edge was not the scan's to retract: it waits for its CVE, and lands
 	// again when a scan lists the CVE once more.
-	if p, ok := graph.AsEdgeParker(s); ok {
+	if p, ok := graph.As[graph.EdgeParker](s); ok {
 		waiting, _, err := p.PendingEdges(ctx, -1)
 		must(err, "pending edges")
 		found := false
@@ -144,6 +144,47 @@ func assertSweepContract(t *testing.T, s graph.Store) {
 	}
 	if !back {
 		t.Error("the estate's edge did not land again when its CVE came back")
+	}
+
+	// A library two images list stays while either still lists it, and goes when neither
+	// does: a sweep withdraws its own scope's claim and nobody else's.
+	has := func(id string) bool {
+		t.Helper()
+		snap, err := s.Snapshot(ctx)
+		must(err, "snapshot")
+		_, ok := snap.NodeByID()[id]
+		return ok
+	}
+	scan("image:sw-x", t0, []ontology.Node{node("sw-x", ontology.LabelImage), node("sw-lib-both", ontology.LabelLibrary)}, nil)
+	scan("image:sw-y", t0, []ontology.Node{node("sw-y", ontology.LabelImage), node("sw-lib-both", ontology.LabelLibrary)}, nil)
+	scan("image:sw-x", t1, []ontology.Node{node("sw-x", ontology.LabelImage)}, nil)
+	_, err = sweeper.Sweep(ctx, "trivy", "image:sw-x", t1)
+	must(err, "sweep of one image")
+	if !has("sw-lib-both") {
+		t.Error("a library another image still lists was swept with the image that dropped it")
+	}
+	scan("image:sw-y", t1, []ontology.Node{node("sw-y", ontology.LabelImage)}, nil)
+	_, err = sweeper.Sweep(ctx, "trivy", "image:sw-y", t1)
+	must(err, "sweep of the other image")
+	if has("sw-lib-both") {
+		t.Error("a library neither image lists any more is still in the graph")
+	}
+
+	// An edge a scan listed before its other end arrived waits parked. When the scope's
+	// next scan leaves it out, the sweep retracts it from the parking lot too, and it does
+	// not land when its end turns up later from another feed.
+	scan("image:sw-z", t0, []ontology.Node{node("sw-z", ontology.LabelImage)},
+		[]ontology.Edge{edge(ontology.EdgeDependsOn, "sw-z", "sw-lib-late")})
+	scan("image:sw-z", t1, []ontology.Node{node("sw-z", ontology.LabelImage)}, nil)
+	_, err = sweeper.Sweep(ctx, "trivy", "image:sw-z", t1)
+	must(err, "sweep of a scope with a parked edge")
+	partial("k8s", []ontology.Node{node("sw-lib-late", ontology.LabelLibrary)}, nil)
+	snap, err = s.Snapshot(ctx)
+	must(err, "snapshot after the parked edge's end arrived")
+	for _, e := range snap.Edges {
+		if e.From == "sw-z" && e.To == "sw-lib-late" {
+			t.Error("an edge its scan retracted while it was parked landed when its end arrived")
+		}
 	}
 
 	// The empty scope is the partial observations': nothing retracts them by omission.

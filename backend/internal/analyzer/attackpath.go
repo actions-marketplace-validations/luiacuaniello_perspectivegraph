@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"math"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -143,6 +144,29 @@ type AttackPath struct {
 func (p AttackPath) Source() ontology.Node { return p.Nodes[0] }
 func (p AttackPath) Target() ontology.Node { return p.Nodes[len(p.Nodes)-1] }
 
+// Route is the path as people read it, its node names joined: "seed → … → jewel".
+func (p AttackPath) Route() string {
+	names := make([]string, 0, len(p.Nodes))
+	for _, n := range p.Nodes {
+		names = append(names, n.Name)
+	}
+	return strings.Join(names, " → ")
+}
+
+// WeakestBasis is the basis of the path's least-evidenced hop (lowest WeightConfidence) -
+// the provenance class calibration recalibrates the path under, a path being only as
+// trustworthy as its weakest hop. Empty when no hop carries a basis. A verdict records it,
+// so the API's and the red-team oracle's verdicts segment alike.
+func (p AttackPath) WeakestBasis() string {
+	basis, best := "", 2.0
+	for _, st := range p.Steps {
+		if st.WeightBasis != "" && st.WeightConfidence < best {
+			basis, best = st.WeightBasis, st.WeightConfidence
+		}
+	}
+	return basis
+}
+
 // pathWorkers configures how many goroutines fan out the per-seed shortest-path
 // searches in FindCriticalPaths. Each internet-exposed seed gets an independent
 // Dijkstra over the same immutable adjacency, so the work parallelizes cleanly
@@ -217,32 +241,9 @@ func FindCriticalPaths(snap graph.Snapshot) []AttackPath {
 	// One result bucket per seed, filled in place so the flattened order matches
 	// the original sequential nested loop (and thus the post-sort output) exactly.
 	perSeed := make([][]AttackPath, len(seeds))
-	if workers := resolvedWorkers(len(seeds)); workers <= 1 {
-		sc := getScratch()
-		defer putScratch(sc)
-		for i, seed := range seeds {
-			perSeed[i] = pathsFromSeed(seed, jewels, adj, nodes, sc)
-		}
-	} else {
-		var wg sync.WaitGroup
-		work := make(chan int)
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				sc := getScratch() // per-worker: sharing one would race
-				defer putScratch(sc)
-				for i := range work {
-					perSeed[i] = pathsFromSeed(seeds[i], jewels, adj, nodes, sc)
-				}
-			}()
-		}
-		for i := range seeds {
-			work <- i
-		}
-		close(work)
-		wg.Wait()
-	}
+	eachOf(len(seeds), func(i int, sc *scratch) {
+		perSeed[i] = pathsFromSeed(seeds[i], jewels, adj, nodes, sc)
+	})
 
 	paths := direct
 	for _, ps := range perSeed {
@@ -257,6 +258,38 @@ func FindCriticalPaths(snap graph.Snapshot) []AttackPath {
 		return paths[i].Score > paths[j].Score
 	})
 	return paths
+}
+
+// eachOf runs do for every index below n over the pool of workers, each with a scratch of
+// its own.
+func eachOf(n int, do func(i int, sc *scratch)) {
+	workers := resolvedWorkers(n)
+	if workers <= 1 {
+		sc := getScratch()
+		defer putScratch(sc)
+		for i := range n {
+			do(i, sc)
+		}
+		return
+	}
+	var wg sync.WaitGroup
+	work := make(chan int)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sc := getScratch() // per-worker: sharing one would race
+			defer putScratch(sc)
+			for i := range work {
+				do(i, sc)
+			}
+		}()
+	}
+	for i := range n {
+		work <- i
+	}
+	close(work)
+	wg.Wait()
 }
 
 // pathsFromSeed runs one seed's Dijkstra and reconstructs the best route to every
@@ -291,7 +324,7 @@ const dbPathTimeout = 10 * time.Second
 // timeout means a runaway enumeration falls back to Dijkstra rather than hanging.
 func CriticalPathsVia(ctx context.Context, store graph.Store, snap graph.Snapshot, maxHops int, useDB bool) []AttackPath {
 	if useDB {
-		if pf, ok := graph.AsPathStore(store); ok {
+		if pf, ok := graph.As[graph.PathStore](store); ok {
 			qctx, cancel := context.WithTimeout(ctx, dbPathTimeout)
 			defer cancel()
 			if raws, err := pf.CriticalPaths(qctx, maxHops); err == nil {
@@ -345,25 +378,12 @@ func attackPathFromRaw(rp graph.RawPath) (AttackPath, bool) {
 	}
 	steps := make([]Step, 0, len(rp.Edges))
 	for i, e := range rp.Edges {
-		p := clampProb(e.ExploitProbability)
+		p := graph.ClampProbability(e.ExploitProbability)
 		method, conf := resolutionOf(e.Properties)
 		basis, basisConf, evid := weightBasisOf(e, rp.Nodes[i], rp.Nodes[i+1])
 		steps = append(steps, Step{EdgeType: e.Type, From: e.From, To: e.To, Probability: p, ResolutionMethod: method, ResolutionConfidence: conf, WeightBasis: basis, WeightConfidence: basisConf, EvidenceCount: evid, WeightCause: weightCauseOf(e, rp.Nodes[i+1])})
 	}
 	return assembleAttackPath(rp.Nodes, steps), true
-}
-
-// clampProb keeps an edge probability in the (0,1] the scoring assumes: a missing
-// or non-positive weight stays traversable but costly rather than making -ln(p)
-// infinite, and anything above 1 is a bad input, not a certainty.
-func clampProb(p float64) float64 {
-	if p <= 0 {
-		return 0.01
-	}
-	if p > 1 {
-		return 1
-	}
-	return p
 }
 
 // directAccessConfidence is how much to trust a direct-access path: the grant that makes
@@ -662,7 +682,7 @@ func pathConfidence(steps []Step) (float64, string) {
 func buildAdjacency(edges []ontology.Edge, nodes map[string]ontology.Node) map[string][]outEdge {
 	adj := make(map[string][]outEdge)
 	for _, e := range edges {
-		p := clampProb(e.ExploitProbability)
+		p := graph.ClampProbability(e.ExploitProbability)
 		method, conf := resolutionOf(e.Properties)
 		basis, basisConf, evid := weightBasisOf(e, nodes[e.From], nodes[e.To])
 		adj[e.From] = append(adj[e.From], outEdge{
@@ -787,18 +807,20 @@ func dijkstra(src string, adj map[string][]outEdge, sc *scratch) (dist map[strin
 	return dist, prev
 }
 
-func reconstruct(seed, jewel string, prev map[string]Step, nodes map[string]ontology.Node) AttackPath {
-	var steps []Step
-	for at := jewel; at != seed; {
+// stepsTo appends to steps the hops from seed to a node its search reached, in order.
+func stepsTo(steps []Step, seed, node string, prev map[string]Step) []Step {
+	first := len(steps)
+	for at := node; at != seed; {
 		st := prev[at]
 		steps = append(steps, st)
 		at = st.From
 	}
-	// steps are jewel→seed; reverse to seed→jewel.
-	for i, j := 0, len(steps)-1; i < j; i, j = i+1, j-1 {
-		steps[i], steps[j] = steps[j], steps[i]
-	}
+	slices.Reverse(steps[first:]) // found from the node back to the seed
+	return steps
+}
 
+func reconstruct(seed, jewel string, prev map[string]Step, nodes map[string]ontology.Node) AttackPath {
+	steps := stepsTo(nil, seed, jewel, prev)
 	pathNodes := make([]ontology.Node, 0, len(steps)+1)
 	pathNodes = append(pathNodes, nodes[seed])
 	for _, st := range steps {

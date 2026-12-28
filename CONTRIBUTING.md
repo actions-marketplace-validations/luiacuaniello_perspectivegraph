@@ -31,7 +31,7 @@ backend/                 Go backend (CGO_ENABLED=0 → static binary, pure-Go re
     ai/                  optional Claude / OpenAI-compatible assistant
     broker/              NATS JetStream wrapper (stream/consumer, dead-letter, backoff)
     normalization/       identity resolution (join confidence) → graph upsert
-    graph/               Store interface + memory & Apache AGE backends + per-tenant Manager
+    graph/               Store interface + memory, plain-table & Apache AGE backends + per-tenant Manager
     analyzer/            path traversal, scoring, Monte Carlo risk, k-shortest, what-if,
                          history/MTTR, TTL pruning, leader-gated side effects
     policy/              architectural invariants (forbidden graph shapes)
@@ -64,7 +64,7 @@ deploy/helm/perspectivegraph/  Helm chart
 deploy/postgres/         the Postgres+AGE image and its init SQL
 deploy/aws/              the read-only role the AWS connector reads with
                          (CloudFormation and Terraform)
-deploy/caddy/ nats/ backup/  the single-VM recipe's TLS proxy, bus and backups
+deploy/caddy/ backup/    the single-VM recipe's TLS proxy and backups
 deploy/observability/    Prometheus alerts and a Grafana dashboard
 deploy/redteam-lab/      the specification of the exploitation lab (not built)
 docs/                    the manual; site/ builds docs.a3thinker.it from it
@@ -77,32 +77,43 @@ and each opens with a comment saying what it is for (`go doc ./internal/<package
 ## Dev loop
 
 ```bash
-make up              # Postgres+AGE + NATS via docker compose
-make run-backend     # Go backend (falls back to in-memory graph if no Postgres)
+make up              # Postgres+AGE via docker compose
+make run-backend     # Go backend, the bus inside it (falls back to in-memory graph if no Postgres)
 make run-frontend    # Vite dev server on :5173
 make seed            # feed sample data → ranked attack paths appear
 make seed-discovery  # K8s + cloud-network + IAM + SSO topology (auto-discovered)
 make test            # Go tests (CGO disabled for static, portable binaries)
+make test-race       # the same tests under the race detector, as CI runs them (needs a C compiler)
 ```
 
 > The backend builds with `CGO_ENABLED=0` (see the Makefile) for static binaries
 > and Go's pure-Go resolver. Keep new dependencies pure-Go so this holds.
+
+> The broker's integration tests need a NATS server, and skip without one: the compose
+> stack runs none, since the bus is inside the backend. Start one for them with
+> `docker run --rm -p 4222:4222 nats -js`, or point `PERSPECTIVE_TEST_NATS_URL` at yours;
+> CI starts its own.
 
 ### Checks CI runs - run them locally before a PR
 
 ```bash
 # Backend (go1.27): build, vet, tests, dependency vulns, and SAST
 cd backend
-GOTOOLCHAIN=go1.27.3 CGO_ENABLED=0 go build ./... && go vet ./... && go test ./...
+GOTOOLCHAIN=go1.27.5 CGO_ENABLED=0 go build ./... && go vet ./... && go test ./...
+GOTOOLCHAIN=go1.27.5 CGO_ENABLED=1 go test -race ./...   # the detector is cgo; slower
 go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-go run github.com/securego/gosec/v2/cmd/gosec@latest -quiet -exclude=G104 ./...
+go run github.com/securego/gosec/v2/cmd/gosec@v2.29.0 -quiet -exclude=G104 ./...
+
+# The Caddy the single-VM recipe builds, a module of its own: dependency vulns
+(cd ../deploy/caddy && go run golang.org/x/vuln/cmd/govulncheck@latest ./...)
 
 # Frontend: types, build, unit tests
 cd ../frontend && npx tsc --noEmit && npm run build && npm test
 ```
 
 CI also runs **gitleaks** (secret scan), `npm audit`, a Trivy image scan, and an
-AGE-store + leader-election integration job against a real Postgres.
+AGE-store + leader-election integration job against a real Postgres, where the
+governance stores and leader election run under the race detector too.
 
 ## Adding a new collector
 
@@ -209,6 +220,10 @@ licence named without its text.
   build uses, because npm records the transitive dependencies of optional
   platform-specific packages only for the platform it runs on: regenerating on macOS
   silently drops entries the Linux build needs, and `npm ci` then fails in CI.
+- **NATS and Keycloak are pinned in several files, and Dependabot updates one.** It moves
+  NATS in the chart's `values.yaml` and Keycloak in `docker-compose.yml`; the same tag and
+  digest also sit in files no Dependabot ecosystem reads, and a Go test fails until they
+  match. On the pull request's branch, `make sync-pins` carries the pin across.
 - **Node is pinned once, and npm comes with it.** The only place Node is named is the
   build stage of `frontend/Dockerfile`, by exact version and digest - Node 24.21.0, which
   ships npm 11.19.0. CI's `setup-node` and `make lockfile` read it through

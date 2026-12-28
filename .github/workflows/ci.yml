@@ -19,10 +19,12 @@ jobs:
       CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.3"
-          cache-dependency-path: backend/go.sum
+          go-version: "1.27.5"
+          cache-dependency-path: |
+            backend/go.sum
+            deploy/caddy/go.sum
       - run: go build ./...
       - run: go vet ./...
       - run: go test ./...
@@ -36,6 +38,14 @@ jobs:
         run: go test -count=1 ./internal/config/
       # Supply-chain gate: fail on a vulnerability the code actually reaches.
       - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
+      # The same gate on the Caddy the single-VM recipe builds, a module of its own. There
+      # Dependabot moves Caddy alone, so a fix in one of its dependencies is a bump by hand,
+      # and until this step nothing that could fail said one was due: GO-2026-6865, which
+      # Caddy's zstd compression reaches in klauspost/compress v1.20.1, came to light through
+      # Scorecard.
+      - name: govulncheck (the single-VM recipe's Caddy)
+        working-directory: deploy/caddy
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.7.0 ./...
       # SAST gate: static security analysis of the tool's OWN source - a security
       # tool should hold itself to the bar it sets. The by-design benign hits
@@ -71,6 +81,30 @@ jobs:
             && go build -o staticcheck honnef.co/go/tools/cmd/staticcheck)
           "$tools/staticcheck" ./...
 
+  # The race detector, on every test that runs without a database. The engine is
+  # concurrent where it matters most - parallel pathfinding, the bus's lanes, the audit
+  # chain's writers, the compute pool - and nothing ran it with -race: the tests passed
+  # on whatever interleaving the scheduler happened to pick. A job of its own, beside the
+  # Backend job rather than in it: the detector slows the tests several times over. It is
+  # cgo, so this is the one job that builds with it; nothing it builds ships. The stores
+  # that need Postgres run under it in the AGE job.
+  race:
+    name: Backend (race detector)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27.5"
+          cache-dependency-path: backend/go.sum
+      - run: go test -race ./...
+
   secrets:
     name: Secret scan (gitleaks)
     runs-on: ubuntu-latest
@@ -98,10 +132,10 @@ jobs:
       PERSPECTIVE_TEST_POSTGRES_DSN: "host=localhost port=5432 user=perspective password=perspective dbname=perspectivegraph sslmode=disable"
       # The governance stores and the migration runner skip themselves without a database,
       # so in the Backend job - which has none - every one of their tests is a silent skip:
-      # six stores holding suppressions, tickets, history, verdicts, KEV holdout and the
-      # audit chain, none of them exercised anywhere. Set at job level rather than on a
-      # single step so the coverage gate below measures them too; otherwise their files
-      # count as uncovered code that nothing ever ran.
+      # seven stores holding suppressions, tickets, history, verdicts, KEV holdout, the
+      # audit chain and the impact ledger, none of them exercised anywhere. Set at job
+      # level rather than on a single step so the coverage gate below measures them too;
+      # otherwise their files count as uncovered code that nothing ever ran.
       PERSPECTIVE_TEST_MIGRATE_DSN: "postgres://perspective:perspective@localhost:5432/perspectivegraph?sslmode=disable"
     # No `services:` block for Postgres, deliberately. A service container starts before
     # the first step, so it can only be an image that already exists in a registry - which
@@ -133,9 +167,9 @@ jobs:
             sleep 2
           done
           echo "::error::Postgres never became ready"; docker logs postgres; exit 1
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.5"
           cache-dependency-path: backend/go.sum
       # The contract test creates the AGE extension + graph itself; just run it.
       # JetStream cannot be a service container: GitHub gives no way to pass the -js
@@ -145,7 +179,7 @@ jobs:
         run: |
           set -euo pipefail
           docker run -d --name nats -p 4222:4222 \
-            nats:2.15.1-scratch@sha256:3af42719041e578167e4f14c67a01d2fdc3c2ee4a228ca8315c6c0e18e15fdac -js
+            nats:2.15.4-scratch@sha256:0991889c3f87631b510ecdf0cd0a93cc119bd4107c07f992419a1bd9349c6f7f -js
           for _ in $(seq 1 30); do
             if nc -z localhost 4222; then echo "nats up"; exit 0; fi
             sleep 1
@@ -153,12 +187,47 @@ jobs:
           echo "::error::NATS never accepted connections"
           exit 1
 
-      - name: Run AGE store contract test
-        run: go test -run TestAGEStoreContract -v ./internal/graph/...
+      # The plain-table store (GRAPH_STORE=tables, docs/adr/0001-graph-storage.md) is held to
+      # the AGE store's contract, on the same database, and copy-graph carries a real AGE
+      # graph into it.
+      - name: Run graph store contract tests (AGE and plain tables)
+        run: |
+          go test -run 'TestAGEStoreContract|TestRelationalStoreContract' -v ./internal/graph/...
+          go test -count=1 -v ./internal/graph/graphcopy/...
+      # Plain tables are the store for a PostgreSQL without AGE, which is what most managed ones
+      # are: the store, and auto choosing it, on the base image the AGE image is built from,
+      # pulled through the mirror above. The cmd test skips where AGE is installed, so the
+      # step checks that it ran.
+      - name: Run the plain-table store on PostgreSQL without AGE
+        run: |
+          set -euo pipefail
+          base=$(awk '/^FROM / {print $2; exit}' "$GITHUB_WORKSPACE/deploy/postgres/Dockerfile")
+          docker run -d --name plain -p 5434:5432 \
+            -e POSTGRES_USER=perspective -e POSTGRES_PASSWORD=perspective -e POSTGRES_DB=perspectivegraph \
+            "$base"
+          # Over TCP: the server the image's first start runs its init scripts on listens on
+          # the socket alone, and stops before the real one starts.
+          ready=""
+          for _ in $(seq 1 60); do
+            if docker exec plain pg_isready -h 127.0.0.1 -U perspective -d perspectivegraph >/dev/null 2>&1; then
+              ready=1; break
+            fi
+            sleep 1
+          done
+          [ -n "$ready" ] || { echo "::error::plain Postgres never became ready"; docker logs plain; exit 1; }
+          export PERSPECTIVE_TEST_POSTGRES_DSN="host=localhost port=5434 user=perspective password=perspective dbname=perspectivegraph sslmode=disable"
+          go test -count=1 -run TestRelationalStoreContract -v ./internal/graph/
+          go test -count=1 ./internal/graph/relational/...
+          go test -count=1 -run TestStoreFactoryOnPlainPostgreSQL -v ./cmd/perspectivegraph/ | tee plain.log
+          grep -q -- '--- PASS: TestStoreFactoryOnPlainPostgreSQL' plain.log
       # Leader election's mutual-exclusion / failover needs a real Postgres
       # advisory lock; run it against the same service DB.
+      # Under the race detector, like the governance stores below: both are concurrency
+      # code, and their tests are where two goroutines meet on a real database.
       - name: Run leader-election integration test
-        run: go test -run TestAdvisoryLockMutualExclusion -v ./internal/leader/...
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -run TestAdvisoryLockMutualExclusion -v ./internal/leader/...
       # The coverage gate lives HERE, not in the Backend job, because it needs this
       # job's Postgres service: internal/graph/age is only exercised when the contract
       # test can reach a real AGE database, and measuring without it understates the
@@ -171,20 +240,33 @@ jobs:
       # would assert the process starts rather than that anything works. cmd's own
       # number is printed for visibility, never enforced.
       # The delivery guarantees, against a real JetStream. They skip without one, so
-      # before this step existed they had never run anywhere but a developer's laptop.
+      # before this step existed they had never run anywhere but a developer's laptop. NATS can
+      # also stop after the wait above, so a skip fails the step - and it runs the whole
+      # package, because a list of names here had already lost two of these tests.
       - name: Run broker delivery integration tests
         working-directory: ./backend
-        run: go test -run 'TestPublishedEventReachesTheHandler|TestFailedHandlerSeesTheEventAgain|TestMalformedMessageIsTerminatedNotRedelivered|TestAckedEventLeavesTheStream|TestEventPublishedBeforeConsumeIsKept|TestStreamFromAnEarlierReleaseIsUpgradedInPlace|TestSlowHandlerIsNotRedelivered|TestConsumeReturnsWhenTheConsumerIsDeleted|TestOnClosedFiresOnlyForAnUnplannedClose|TestHandledEventsAreCounted|TestConnectKeepsTheOperatorsStreamSettings|TestAnEventLargerThanAMessageArrivesWholeAndItsBatchCompletes' -v -timeout 240s ./internal/broker/...
+        run: |
+          set -euo pipefail
+          go test -count=1 -v -timeout 240s ./internal/broker/... | tee broker.log
+          if grep -- '--- SKIP' broker.log; then
+            echo "::error::broker tests were skipped: NATS did not answer"
+            docker logs --tail 20 nats
+            exit 1
+          fi
 
       # The governance stores, against a real database. Their failure modes are all
       # concurrency ones - two replicas forking the audit hash chain, a re-seal moving a
       # KEV grading date, a migration racing another replica's - so an in-memory stand-in
       # would assert nothing that matters. Run explicitly rather than left to the coverage
-      # step so a failure here names the store that broke.
+      # step so a failure here names the store that broke - and under the race detector,
+      # which is what tells two goroutines meeting on one of them from luck.
       - name: Run governance store integration tests
+        env:
+          CGO_ENABLED: "1"
         run: |
-          go test -count=1 ./internal/pgmigrate/... ./internal/audit/... ./internal/suppress/... \
-            ./internal/ticket/... ./internal/history/... ./internal/validation/... ./internal/kevholdout/...
+          go test -race -count=1 ./internal/pgmigrate/... ./internal/audit/... ./internal/suppress/... \
+            ./internal/ticket/... ./internal/history/... ./internal/validation/... ./internal/kevholdout/... \
+            ./internal/impact/...
 
       - name: Coverage gate (libraries ≥ 80%)
         run: ../scripts/coverage-gate.sh 80
@@ -199,12 +281,48 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 
-      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.16.4
 
+      # A default install has to say where its credentials come from, so the chart is linted
+      # with the shortest answer and with the demo profile, the one that needs none.
       - name: Lint
-        run: helm lint deploy/helm/perspectivegraph
+        run: |
+          set -euo pipefail
+          helm lint deploy/helm/perspectivegraph --set secrets.generate=true
+          helm lint deploy/helm/perspectivegraph --set backend.env=demo
+
+      # The production profile is the default, and the backend refuses to start in it
+      # without an API credential and an ingest secret - so a render that names neither
+      # must stop, with the message that lists the way out, and every way out must render.
+      # On by default too: the NetworkPolicies that close the bundled database and bus to
+      # everything but the backend.
+      - name: A default install names where its credentials come from
+        run: |
+          set -euo pipefail
+          chart=deploy/helm/perspectivegraph
+          if out=$(helm template pg "$chart" 2>&1); then
+            echo "a render with the default values succeeded, with no credential configured" >&2
+            exit 1
+          fi
+          grep -q 'backend.env is production, the default, and no credential is configured' <<<"$out" \
+            || { echo "a default render failed, but not on the credentials guard:" >&2; echo "$out" >&2; exit 1; }
+          # A token without an ingest secret is half of what the backend needs.
+          if helm template pg "$chart" --set auth.apiTokens=t:admin >/dev/null 2>&1; then
+            echo "an API token alone passed the guard; the backend would refuse to start" >&2
+            exit 1
+          fi
+          for choice in "--set secrets.generate=true" \
+                        "--set secrets.existingSecret=perspectivegraph-secrets" \
+                        "--set auth.apiTokens=t:admin --set ingest.hmacSecret=s" \
+                        "--set backend.env=demo"; do
+            # shellcheck disable=SC2086
+            rendered=$(helm template pg "$chart" $choice)
+            policies=$(grep -c '^kind: NetworkPolicy$' <<<"$rendered" || true)
+            [ "$policies" = 2 ] || { echo "$choice: $policies NetworkPolicies, want 2 (postgres, nats)" >&2; exit 1; }
+            echo "ok: $choice"
+          done
 
       # --require-hashes, not just a version: a version alone still trusts whatever
       # PyPI serves under it. Every Action here is pinned to a SHA and every image to a
@@ -213,17 +331,20 @@ jobs:
 
       # `restricted` is the Pod Security Standard most clusters this lands in enforce, and
       # a pod that misses one of its fields is refused admission rather than merely being
-      # less hardened - so this is a compatibility gate as much as a security one. The demo
-      # defaults and the production overlay are checked, each also with the database handed
-      # to CloudNativePG - a render that needs the operator's API, which --api-versions
-      # declares here because no cluster is there to answer.
+      # less hardened - so this is a compatibility gate as much as a security one. The
+      # defaults (with the credentials generated, the choice a default install has to make),
+      # the demo profile and the production overlay are checked, the first and the last also
+      # with the database handed to CloudNativePG - a render that needs the operator's API,
+      # which --api-versions declares here because no cluster is there to answer.
       - name: Admissible (restricted PSS) and self-healing (probes)
         run: |
           set -euo pipefail
           cnpg="--api-versions postgresql.cnpg.io/v1/Cluster --set postgres.cloudnativepg.enabled=true"
           prod="-f deploy/helm/perspectivegraph/values-production.yaml"
           generated="--set secrets.existingSecret= --set secrets.generate=true --set postgres.auth.password=ci"
-          for values in "" "$prod" "$cnpg" "$cnpg $prod" "$prod $generated"; do
+          default="--set secrets.generate=true"
+          demo="--set backend.env=demo"
+          for values in "$default" "$demo" "$prod" "$cnpg $default" "$cnpg $prod" "$prod $generated"; do
             # shellcheck disable=SC2086
             helm template pg deploy/helm/perspectivegraph $values \
               | python3 scripts/chart-check.py
@@ -239,7 +360,7 @@ jobs:
           set -euo pipefail
           render() {
             helm template pg deploy/helm/perspectivegraph \
-              --set ingress.enabled=true --set ingress.allowUnauthenticated=true "$@"
+              --set ingress.enabled=true --set secrets.generate=true "$@"
           }
           check() {
             python3 -c '
@@ -259,6 +380,44 @@ jobs:
           render --set ingress.maxBodySize= \
             | check '!nginx.ingress.kubernetes.io/proxy-body-size' '!nginx.org/client-max-body-size'
 
+      # On EKS, the webhook that binds a role to the service account edits the pod after the
+      # chart: a container whose env does not name them gets the cluster's Region and, with IRSA,
+      # the pod's own role in AWS_ROLE_ARN - and env wins over the ConfigMap the chart fills. So
+      # what the chart was told to read has to outlive that, and the pod still get its role. The
+      # rules are the webhook's own (amazon-eks-pod-identity-webhook, addEnvToContainer).
+      - name: On EKS the backend keeps the Region and the roles it was given
+        run: |
+          set -euo pipefail
+          seen() {
+            helm template pg deploy/helm/perspectivegraph --set secrets.generate=true "$@" | python3 -c '
+          import sys, yaml
+          docs = [d for d in yaml.safe_load_all(sys.stdin) if d]
+          pod = next(d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-backend"))
+          backend = pod["spec"]["template"]["spec"]["containers"][0]
+          given = {}
+          for source in backend["envFrom"]:
+              name = source["configMapRef"]["name"]
+              given |= next(d for d in docs if d["kind"] == "ConfigMap" and d["metadata"]["name"] == name)["data"]
+          env = {e["name"]: e.get("value") for e in backend["env"]}
+          region, role = ("AWS_REGION", "AWS_DEFAULT_REGION"), ("AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE")
+          if not any(k in env for k in region):
+              env |= dict.fromkeys(region, "the cluster")
+          if not any(k in env for k in role):
+              env |= dict.fromkeys(role, "the pod")
+          engine = given | env
+          print(*(engine.get(k) or "none" for k in ("AWS_REGION", *role, "AWS_CONNECTOR_ROLE_ARN")), sep=", ")
+          '
+          }
+          check() {
+            want=$1; shift
+            got=$(seen "$@")
+            [ "$got" = "$want" ] || { echo "$*: the engine sees $got; want $want" >&2; exit 1; }
+            echo "ok: $got"
+          }
+          check "the cluster, the pod, the pod, none"
+          check "eu-west-1, the pod, the pod, arn:a" \
+            --set connectors.aws.region=eu-west-1 --set connectors.aws.roleArn=arn:a
+
       # The CSP pins a hash of the one inline script in index.html, and two nginx configs
       # serve the same SPA - the image's and the chart's. Either drifting shows up as a
       # blank or unstyled dashboard in production and nowhere in the build, so check it
@@ -275,10 +434,11 @@ jobs:
       # lists is exactly what gets scanned and reported beside the chart. An annotation
       # that falls behind the templates therefore does not go stale quietly - it publishes
       # a security report for a set of images nobody installs. Listing fewer than the chart
-      # deploys is the failure that matters, and it is the flattering one.
+      # deploys is the failure that matters, and it is the flattering one. A default install
+      # has to name its credentials; generating them deploys no other image.
       - name: Artifact Hub images match what a default install deploys
         run: |
-          helm template pg deploy/helm/perspectivegraph > /tmp/rendered.yaml
+          helm template pg deploy/helm/perspectivegraph --set secrets.generate=true > /tmp/rendered.yaml
           python3 - <<'PY'
           import re, sys, yaml
           chart = yaml.safe_load(open("deploy/helm/perspectivegraph/Chart.yaml"))
@@ -351,7 +511,7 @@ jobs:
         # By path from the workspace: some jobs run their steps from backend/.
         run: bash "$GITHUB_WORKSPACE/scripts/ci-docker-mirror.sh"
 
-      - uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.16.4
 
@@ -368,9 +528,9 @@ jobs:
       # coupled: kind v0.31 writes a v1beta3 kubeadm config, which a v1.37 node rejects.
       # The runner image ships its own, newer kind; the version check below proves the
       # pinned one is the one on PATH rather than trusting PATH order.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.5"
           cache: false
 
       - name: Install kind v0.31.0
@@ -394,9 +554,10 @@ jobs:
   # The single-VM recipe (make prod-init: docker-compose.vm.yml behind Caddy) run the way an
   # operator runs it, and on Linux on purpose: Compose mounts secrets with the host's owners
   # and modes, which decide whether the containers can open them at all - and Docker Desktop
-  # maps ownership away, so a laptop cannot show it. It checks TLS, the API and NATS
-  # credentials, a signed ingest through Caddy, a backup, and a restore of that backup. The
-  # script is the command a contributor runs (make prod-smoke), not a CI-only path.
+  # maps ownership away, so a laptop cannot show it. It checks TLS, the API credentials, a
+  # bus with no port, a signed ingest through Caddy, a backup, a restore of that backup, and
+  # an upgrade over an older install. The script is the command a contributor runs (make
+  # prod-smoke), not a CI-only path: here it only publishes on 127.0.0.1, and says why.
   prod-smoke:
     name: Single-VM recipe (prod-init, TLS, backup, restore)
     runs-on: ubuntu-latest
@@ -409,9 +570,9 @@ jobs:
         # By path from the workspace: some jobs run their steps from backend/.
         run: bash "$GITHUB_WORKSPACE/scripts/ci-docker-mirror.sh" "$GITHUB_WORKSPACE/docker-compose.yml" "$GITHUB_WORKSPACE/deploy/caddy/Dockerfile"
       # For the CLI the check signs its reports with, built from this commit.
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.5"
           cache-dependency-path: backend/go.sum
       - name: Run the recipe end to end
         run: bash scripts/prod-smoke.sh
@@ -490,7 +651,7 @@ jobs:
         run: |
           version="$(bash ../scripts/node-image.sh --version)"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ steps.node.outputs.version }}
           cache: npm
@@ -515,38 +676,15 @@ jobs:
       - run: npm run build
       - name: Unit tests (Vitest)
         run: npm test
-      # Supply-chain gate: fail on a high/critical advisory in the JS deps.
-      #
-      # Retried, because `npm audit` exits non-zero for two unrelated reasons - an advisory
-      # was found, and the registry could not be reached - and npmjs.org has answered 503
-      # twice on this repository in one day, on both the legacy and the current endpoint.
-      # A retry is the whole fix: the gate still FAILS if the registry is genuinely down,
-      # so a build never passes without having been audited. It just does not fail on a
-      # blip. The two outcomes are told apart by the shape of the output rather than by
-      # npm's error schema, which is theirs to change: a well-formed report is judged on
-      # its counts, anything else is a failed attempt.
+      # Supply-chain gate: fail on a high/critical advisory in the JS deps - in the
+      # production dependencies without exception, in the build and test tooling unless
+      # frontend/audit-exceptions.json names it, with its reason and a date it must be
+      # reviewed by. The script is the documentation site's, and so is its retry: npm audit
+      # exits non-zero both when it finds something and when the registry does not answer
+      # (npmjs.org answered 503 twice on this repository in one day), and only a well-formed
+      # report is judged - a build never passes without having been audited.
       - name: npm audit (high/critical)
-        run: |
-          set -uo pipefail
-          for delay in 0 10 30; do
-            if [ "$delay" -gt 0 ]; then
-              echo "the registry did not return a report; retrying in ${delay}s"
-              sleep "$delay"
-            fi
-            out="$(npm audit --json 2>/dev/null || true)"
-            if printf '%s' "$out" | jq -e '.metadata.vulnerabilities.high' >/dev/null 2>&1; then
-              n="$(printf '%s' "$out" | jq '.metadata.vulnerabilities.high + .metadata.vulnerabilities.critical')"
-              if [ "$n" -gt 0 ]; then
-                echo "::error::$n high/critical advisory(ies) in the npm dependency tree"
-                npm audit --audit-level=high || true
-                exit 1
-              fi
-              echo "npm audit: no high or critical advisories"
-              exit 0
-            fi
-          done
-          echo "::error::npm audit could not get a report from the registry after 3 attempts. The gate did not run, so this build fails rather than passing unaudited - re-run the job."
-          exit 1
+        run: node ../scripts/npm-audit.mjs --strict-production
 
   # Dependency licences. An Apache-2.0 project that ships binaries and images has to
   # know what it is redistributing, and "we would have noticed" is not a control: a
@@ -567,9 +705,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v4
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.3"
+          go-version: "1.27.5"
           cache-dependency-path: backend/go.sum
 
       # --ignore our own module: its licence is this repository's (LICENSE lives at the
@@ -594,7 +732,7 @@ jobs:
         run: |
           version="$(bash scripts/node-image.sh --version)"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ steps.node.outputs.version }}
           cache: npm
@@ -645,6 +783,8 @@ jobs:
           docker build -t perspectivegraph-dashboard:ci frontend
           docker build -t perspectivegraph-postgres:ci deploy/postgres
           docker build -t perspectivegraph-caddy:ci deploy/caddy
+      - name: The dashboard lets an SSO sign-in finish
+        run: bash scripts/dashboard-csp-smoke.sh perspectivegraph-dashboard:ci
       # Installed from a SHA-pinned action rather than curling an install script off
       # a moving branch and piping it to a shell. The old form re-fetched whatever
       # `main` happened to contain at that moment and executed it in CI: a scanner

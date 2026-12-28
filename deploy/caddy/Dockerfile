@@ -15,12 +15,13 @@
 #     keeps this pin, and go.mod's, in step with the rest - the standard library is patched
 #     whenever this project takes a Go release;
 #   * the source is main.go and go.mod beside this file: Caddy's own main package, with
-#     go.mod deciding every dependency's version. It requires exactly what Caddy 2.11.7
-#     does except where a fix needed more - which Trivy's scan of this image reports in
-#     CI - and Dependabot proposes Caddy's releases. go.sum pins every module's hash.
+#     go.mod deciding every dependency's version. It requires exactly what its Caddy
+#     release does except where a fix needed more - which govulncheck on this module and
+#     Trivy's scan of this image report in CI - and Dependabot proposes Caddy's releases.
+#     go.sum pins every module's hash.
 #
 # The official image's Alpine userland is gone with it: it carried a High of its own, in zlib.
-FROM golang:1.27.3-alpine@sha256:f2c872bcee949b7be9c490efd02b48a8a2fbf947cdf533f1c58525ec9d8170fd AS build
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 WORKDIR /src
 COPY go.mod go.sum main.go ./
 # Caddy reads its version from the build information of the module that requires it, so
@@ -30,7 +31,7 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/caddy . \
  && mkdir -p /out/data /out/config
 
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:18f4cc26c9ffa7f20a359298be7deadac5c607c8e03a02b8119f1a5fc2f82c99
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /out/caddy /usr/bin/caddy
 # The certificates and the ACME account key live in /data, a volume in the compose file. An
 # empty volume takes the owner of the directory it is mounted over, so these two make it

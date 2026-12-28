@@ -1,9 +1,7 @@
 package api
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"sync"
@@ -12,7 +10,6 @@ import (
 	"github.com/graphql-go/graphql/language/ast"
 	"github.com/graphql-go/graphql/language/parser"
 	"github.com/graphql-go/graphql/language/source"
-	"github.com/graphql-go/handler"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
 	"github.com/luiacuaniello/perspectivegraph/internal/clientip"
@@ -22,6 +19,7 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/ratelimit"
 	"github.com/luiacuaniello/perspectivegraph/internal/reqid"
 	"github.com/luiacuaniello/perspectivegraph/internal/secwatch"
+	"github.com/luiacuaniello/perspectivegraph/internal/tracing"
 )
 
 const (
@@ -121,22 +119,13 @@ func (a *API) WithAbuseWatchers(exfil, authGuard *secwatch.Watcher) *API {
 }
 
 // Handler builds the HTTP routes for the BFF: a GraphQL endpoint (with the
-// in-browser GraphiQL playground enabled), a health check and Prometheus
+// in-browser GraphiQL playground while the API is open), a health check and Prometheus
 // /metrics. CORS is opened for the local Vite dev server.
 func (a *API) Handler() (http.Handler, error) {
 	schema, err := a.Schema()
 	if err != nil {
 		return nil, err
 	}
-
-	gql := handler.New(&handler.Config{
-		Schema: &schema,
-		Pretty: true,
-		// The in-browser playground is open by design; disable it when the API
-		// is authenticated so a secured deployment doesn't expose it.
-		GraphiQL:   !a.authEnabled(),
-		Playground: false,
-	})
 
 	mux := http.NewServeMux()
 	// Health has to be able to say no, or it is decoration. It used to return 200
@@ -166,9 +155,13 @@ func (a *API) Handler() (http.Handler, error) {
 		return a.limiter.Middleware(counting(name, h))
 	}
 
-	// Guard the query (depth + body size), give the request its heavy-analysis budget
-	// (compute.go), then memoize one snapshot per request.
-	mux.Handle("/graphql", secured("graphql", withQueryGuard(a.introspectionAllowed(), withComputeScope(withSnapshotCache(gql, a.manager)))))
+	// Read the request once (transport.go), guard the document it holds (depth, field
+	// budget, introspection), give the request its deadline and its heavy-analysis budget
+	// (compute.go), then memoize one snapshot per request - read once for all the requests
+	// that want it at the same time (snapflight.go) - and run it. The playground is open
+	// by design, and only while the API is: a secured deployment does not serve it.
+	gql := executeGraphQL(schema)
+	mux.Handle("/graphql", secured("graphql", withGraphQLTransport(!a.authEnabled(), withQueryGuard(a.introspectionAllowed(), withRequestDeadline(withComputeScope(withSnapshotCache(gql, a.manager, &a.snapFlights)))))))
 	// SIEM enrichment export (NDJSON) and OSCAL assessment-results, same scoping.
 	// Who the caller is and whether they may write - read by the dashboard to disable the
 	// actions the server would refuse. Behind auth like the data it describes.
@@ -194,7 +187,7 @@ func (a *API) Handler() (http.Handler, error) {
 	mux.Handle("POST /remediation/pr", secured("remediation_pr", http.HandlerFunc(a.openRemediationPR)))
 	// The merge gate: what a change adds to the attack paths, computed on a copy of the
 	// graph and never written (gate.go). A heavy analysis, so it gets the request budget.
-	mux.Handle("POST /gate/impact", secured("gate_impact", withComputeScope(http.HandlerFunc(a.handleGateImpact))))
+	mux.Handle("POST /gate/impact", secured("gate_impact", withRequestDeadline(withComputeScope(withSnapshotCache(http.HandlerFunc(a.handleGateImpact), a.manager, &a.snapFlights)))))
 	// AI-native layer (self-gated on ANTHROPIC_API_KEY): NL query, exec summary,
 	// and plain-English path explanation.
 	// Signed-in callers only, and a rate limit of their own: see aiGate.
@@ -211,7 +204,7 @@ func (a *API) Handler() (http.Handler, error) {
 
 	// reqid is OUTERMOST so every request has an id, including the ones rejected by
 	// CORS, the rate limiter or auth - those are exactly the ones someone asks about.
-	return reqid.Middleware(a.withCORS(mux)), nil
+	return reqid.Middleware(a.withCORS(tracing.Handler(mux))), nil
 }
 
 // counting records the response status class for a named handler.
@@ -259,52 +252,38 @@ func (a *API) introspectionAllowed() bool {
 	}
 }
 
+// withQueryGuard measures the document withGraphQLTransport read - the same value the
+// executor runs, taken from the same place - and refuses one over budget before it runs.
+//
+// It used to read a POST's document from a JSON body alone, while graphql-go/handler took
+// it from the URL's `query` first, for any method, and from a body sent as
+// application/graphql or as a form. Those three reached the executor without a check:
+// depth, field count and introspection went unmeasured, and a 209 KiB request of 9,000
+// aliases of attackPaths allocated 242 MiB for each path of the estate. There is one
+// reader now, so the document measured is the document run.
 func withQueryGuard(allowIntrospection bool, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// GET (GraphiQL UI, or ?query=) and POST (the standard transport).
-		var query string
-		if r.Method == http.MethodPost {
-			r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				http.Error(w, `{"errors":[{"message":"request body too large"}]}`, http.StatusRequestEntityTooLarge)
-				return
-			}
-			// Restore the body for the downstream handler.
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			var params struct {
-				Query string `json:"query"`
-			}
-			_ = json.Unmarshal(body, &params) // non-JSON bodies fall through to the handler's own error
-			query = params.Query
-		} else {
-			query = r.URL.Query().Get("query")
+		req, ok := graphqlRequestFrom(r.Context())
+		if !ok {
+			// Fail closed: a document the guard cannot see must not reach the executor.
+			writeGraphQLError(w, http.StatusInternalServerError, "the GraphQL request was not read")
+			return
 		}
-
-		if query != "" {
-			if !allowIntrospection && usesIntrospection(query) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				_, _ = io.WriteString(w, `{"errors":[{"message":"schema introspection is disabled"}]}`)
+		if !allowIntrospection && usesIntrospection(req.Query) {
+			writeGraphQLError(w, http.StatusBadRequest, "schema introspection is disabled")
+			return
+		}
+		// A parse failure is deliberately NOT rejected here: this uses the same
+		// parser the executor does, so anything unparseable fails downstream on its
+		// own terms, with a proper GraphQL error instead of ours.
+		if c, err := queryCost(req.Query); err == nil {
+			switch {
+			case c.depth > maxQueryDepth:
+				writeGraphQLError(w, http.StatusBadRequest, "query exceeds maximum depth")
 				return
-			}
-			// A parse failure is deliberately NOT rejected here: this uses the same
-			// parser the executor does, so anything unparseable fails downstream on its
-			// own terms, with a proper GraphQL error instead of ours.
-			if c, err := queryCost(query); err == nil {
-				var msg string
-				switch {
-				case c.depth > maxQueryDepth:
-					msg = "query exceeds maximum depth"
-				case c.selections > maxQuerySelections:
-					msg = "query exceeds maximum complexity"
-				}
-				if msg != "" {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusBadRequest)
-					_, _ = io.WriteString(w, `{"errors":[{"message":"`+msg+`"}]}`)
-					return
-				}
+			case c.selections > maxQuerySelections:
+				writeGraphQLError(w, http.StatusBadRequest, "query exceeds maximum complexity")
+				return
 			}
 		}
 		next.ServeHTTP(w, r)
@@ -528,9 +507,11 @@ type snapCtxKey struct{}
 
 // snapshotLoader memoizes one store snapshot for the lifetime of a request,
 // scoped to the request's tenant: a dashboard query asking for posture + graph
-// used to scan the store twice.
+// used to scan the store twice. The read itself is shared with the other requests
+// that want the same graph at the same time (snapshotFlights).
 type snapshotLoader struct {
 	manager *graph.Manager
+	flights *snapshotFlights
 	once    sync.Once
 	snap    graph.Snapshot
 	err     error
@@ -540,18 +521,19 @@ func (l *snapshotLoader) load(ctx context.Context) (graph.Snapshot, error) {
 	l.once.Do(func() {
 		// Lookup, not For: reading a tenant that has never been written must not
 		// create it. It simply has an empty graph.
-		store, ok := l.manager.Lookup(tenantOf(ctx))
+		tenant := tenantOf(ctx)
+		store, ok := l.manager.Lookup(tenant)
 		if !ok {
 			return
 		}
-		l.snap, l.err = store.Snapshot(ctx)
+		l.snap, l.err = l.flights.read(ctx, graph.NormalizeTenant(tenant), store)
 	})
 	return l.snap, l.err
 }
 
-func withSnapshotCache(next http.Handler, manager *graph.Manager) http.Handler {
+func withSnapshotCache(next http.Handler, manager *graph.Manager, flights *snapshotFlights) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx := context.WithValue(r.Context(), snapCtxKey{}, &snapshotLoader{manager: manager})
+		ctx := context.WithValue(r.Context(), snapCtxKey{}, &snapshotLoader{manager: manager, flights: flights})
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

@@ -15,6 +15,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"log/slog"
@@ -26,10 +27,11 @@ import (
 	"github.com/luiacuaniello/perspectivegraph/internal/clientip"
 	"github.com/luiacuaniello/perspectivegraph/internal/metrics"
 	"github.com/luiacuaniello/perspectivegraph/internal/secwatch"
+	tnt "github.com/luiacuaniello/perspectivegraph/internal/tenant"
 )
 
 // DefaultTenant is the tenant used when auth is open or no tenant is specified.
-const DefaultTenant = "default"
+const DefaultTenant = tnt.Default
 
 // AnonymousSubject is the subject of a caller who presented no credential: on an open
 // instance, and on one published read-only (API_ANONYMOUS_ROLE). An API credential always
@@ -109,7 +111,9 @@ func ParseRole(s string) (Role, bool) { return parseRole(s) }
 type Principal struct {
 	Subject string // token fingerprint, JWT sub, or "hmac"
 	Role    Role
-	Tenant  string
+	// Tenant is normalized (tenant.Normalize) by whatever authenticated the principal, so
+	// it is the one spelling every store keys the tenant by: "Acme-Corp" is "acme_corp".
+	Tenant string
 	// Apps, when non-empty, restricts read access to attack paths / assets that
 	// touch one of these applications (object-level RBAC within a tenant). Empty
 	// means unrestricted (all applications in the tenant).
@@ -151,15 +155,58 @@ func (c Chain) Enabled() bool {
 }
 
 func (c Chain) Authenticate(r *http.Request) (Principal, bool) {
+	p, _, ok := c.resolve(r)
+	return p, ok
+}
+
+func (c Chain) resolve(r *http.Request) (Principal, refusal, bool) {
+	why := refusedUnknown
 	for _, a := range c {
 		if a == nil || !a.Enabled() {
 			continue
 		}
-		if p, ok := a.Authenticate(r); ok {
-			return p, true
+		p, w, ok := resolve(a, r)
+		if ok {
+			return p, refusedUnknown, true
+		}
+		if w != refusedUnknown {
+			why = w
 		}
 	}
-	return Principal{}, false
+	return Principal{}, why, false
+}
+
+// refusal is why a presented credential was not accepted. Only refusedUnknown looks like
+// guessing, and only it counts toward the brute-force lockout: the others are credentials
+// this instance has reason to believe were somebody's.
+type refusal int
+
+const (
+	// refusedUnknown is a credential nobody vouches for: unknown, malformed, forged, or
+	// issued for another application.
+	refusedUnknown refusal = iota
+	// refusedExpired is one this instance accepted, or would have, until its time ran out.
+	refusedExpired
+	// refusedEarly is a genuine token whose time has not come: two clocks disagree.
+	refusedEarly
+	// refusedNoTenant is a genuine token that names no tenant where several are served.
+	refusedNoTenant
+	// refusedUnverified is a token that could not be judged, because the identity
+	// provider's keys are out of reach.
+	refusedUnverified
+)
+
+// refuser is an Authenticator that can also say why it refused the credential on a request.
+type refuser interface {
+	resolve(r *http.Request) (Principal, refusal, bool)
+}
+
+func resolve(a Authenticator, r *http.Request) (Principal, refusal, bool) {
+	if e, ok := a.(refuser); ok {
+		return e.resolve(r)
+	}
+	p, ok := a.Authenticate(r)
+	return p, refusedUnknown, ok
 }
 
 // ── static bearer tokens → role + tenant ────────────────────────────
@@ -185,11 +232,16 @@ type TokenStore struct {
 type tokenEntry struct {
 	hashed    bool      // value is a sha256 hex digest, not the raw token
 	value     string    // raw token (plaintext) or lowercase hex digest (hashed)
-	principal Principal // role + tenant + apps resolved at parse time
+	principal Principal // role + tenant (normalized) + apps resolved at parse time
 	expiry    time.Time // zero = no expiry
+	// written is the tenant as API_TOKENS spells it. The principal carries the normalized
+	// form; the startup checks need this one, to tell two names that become one tenant
+	// from one name written in two cases.
+	written string
 }
 
-// Tenants lists the tenants the store's tokens name, each once, as they are written.
+// Tenants lists the tenants the store's tokens name, each once, as they are written. The
+// principals the store authenticates carry them normalized.
 func (ts *TokenStore) Tenants() []string {
 	if ts == nil {
 		return nil
@@ -197,7 +249,7 @@ func (ts *TokenStore) Tenants() []string {
 	seen := map[string]bool{}
 	var out []string
 	for _, e := range ts.entries {
-		if t := e.principal.Tenant; !seen[t] {
+		if t := e.written; !seen[t] {
 			seen[t] = true
 			out = append(out, t)
 		}
@@ -259,8 +311,8 @@ func NewTokenStore(spec string) *TokenStore {
 			hashed, value = true, strings.ToLower(strings.TrimSpace(h))
 		}
 		ts.entries = append(ts.entries, tokenEntry{
-			hashed: hashed, value: value, expiry: expiry,
-			principal: Principal{Subject: "token:" + fingerprint(value), Role: role, Tenant: tenant, Apps: apps},
+			hashed: hashed, value: value, expiry: expiry, written: tenant,
+			principal: Principal{Subject: "token:" + fingerprint(value), Role: role, Tenant: tnt.Normalize(tenant), Apps: apps},
 		})
 	}
 	return ts
@@ -269,15 +321,20 @@ func NewTokenStore(spec string) *TokenStore {
 func (t *TokenStore) Enabled() bool { return len(t.entries) > 0 }
 
 func (t *TokenStore) Authenticate(r *http.Request) (Principal, bool) {
+	p, _, ok := t.resolve(r)
+	return p, ok
+}
+
+func (t *TokenStore) resolve(r *http.Request) (Principal, refusal, bool) {
 	provided := bearer(r)
 	if provided == "" {
-		return Principal{}, false
+		return Principal{}, refusedUnknown, false
 	}
 	presentedHash := sha256Hex(provided)
 	now := t.now()
 	// Constant-time compare so timing can't distinguish a near-match from a miss.
 	var found Principal
-	ok := false
+	why, ok := refusedUnknown, false
 	for _, e := range t.entries {
 		cmp := provided
 		if e.hashed {
@@ -287,11 +344,12 @@ func (t *TokenStore) Authenticate(r *http.Request) (Principal, bool) {
 			continue
 		}
 		if !e.expiry.IsZero() && !now.Before(e.expiry) {
+			why = refusedExpired
 			continue // matched, but the token has expired
 		}
 		found, ok = e.principal, true
 	}
-	return found, ok
+	return found, why, ok
 }
 
 func sha256Hex(s string) string {
@@ -301,18 +359,28 @@ func sha256Hex(s string) string {
 
 func fingerprint(s string) string { return sha256Hex(s)[:8] }
 
+// bearer is the token of an Authorization header, whose scheme is spelled in any case
+// (RFC 9110).
 func bearer(r *http.Request) string {
-	if v, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
-		return strings.TrimSpace(v)
+	scheme, token, _ := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !strings.EqualFold(scheme, "Bearer") {
+		return ""
 	}
-	return ""
+	return strings.TrimSpace(token)
+}
+
+// distinct tells one wrong credential from another without keeping either: eight bytes of a
+// hash are enough for that, and a flood of them stays small.
+func distinct(credential string) uint64 {
+	sum := sha256.Sum256([]byte(credential))
+	return binary.BigEndian.Uint64(sum[:8])
 }
 
 // ── role-gated API middleware ───────────────────────────────────────
 
 // RequireRole authenticates the request, checks the role, stores the principal
 // on the context, audits the access, and calls next. OPTIONS passes through.
-// guard (nil-safe) locks out an IP that exceeds the failed-attempt threshold,
+// guard (nil-safe) locks out an IP that presents too many different wrong credentials,
 // blunting credential brute force before the (constant-time) token check runs.
 // ips decides which address the lockout keys on and which one the audit records. A nil
 // resolver trusts no proxy, which is the safe default rather than the spoofable one.
@@ -332,35 +400,90 @@ func RequireRole(authn Authenticator, min Role, rec audit.Recorder, guard *secwa
 			tooManyRequests(w)
 			return
 		}
-		p, ok := authn.Authenticate(r)
+		p, why, ok := resolve(authn, r)
 		if !ok || p.Role < min {
-			switch {
-			case ok:
-				metrics.AuthDenied.WithLabelValues("api", "insufficient_role").Inc()
-			case bearer(r) != "":
-				metrics.AuthDenied.WithLabelValues("api", "invalid_credential").Inc()
-			default:
-				metrics.AuthDenied.WithLabelValues("api", "missing_credential").Inc()
+			no := denialFor(ok, why, bearer(r) != "")
+			metrics.AuthDenied.WithLabelValues("api", no.reason).Inc()
+			rec.Record(r.Context(), "auth.deny", "unknown", "", "",
+				map[string]any{"path": r.URL.Path, "remote": ip, "reason": no.reason})
+			if no.guess {
+				guard.ObserveDistinct(ip, distinct(bearer(r))) // may trip the lockout + alert
 			}
-			rec.Record(r.Context(), "auth.deny", "unknown", "", "", map[string]any{"path": r.URL.Path, "remote": ip})
-			// Only a *rejected credential* counts toward the brute-force lockout -
-			// i.e. a bearer token was presented and authentication failed (!ok). An
-			// anonymous request (no Authorization header) isn't credential guessing,
-			// and a valid token with an insufficient role (ok but p.Role < min) is an
-			// authorization miss, not a brute-force attempt. Counting either would let
-			// a login-gated SPA polling before sign-in - or any unauthenticated
-			// client - trip the lockout on itself; raw request volume is already
-			// bounded by the per-IP rate limiter.
-			if !ok && bearer(r) != "" {
-				guard.Observe(ip, 1) // may trip the lockout + alert
-			}
-			unauthorized(w, "invalid or insufficient credentials")
+			no.write(w)
 			return
 		}
 		rec.Record(r.Context(), "api", p.Subject, p.Role.String(), p.Tenant,
 			map[string]any{"method": r.Method, "path": r.URL.Path, "remote": ip})
 		next.ServeHTTP(w, r.WithContext(WithPrincipal(r.Context(), p)))
 	})
+}
+
+// denial is one way of refusing a request: what the caller is told, and whether the attempt
+// counts toward the brute-force lockout.
+type denial struct {
+	// reason is the label on perspectivegraph_auth_denied_total, the reason in the audit
+	// record and the "code" of the answer, which is what a client decides from: the dashboard
+	// drops an expired sign-in and keeps one that merely could not be checked.
+	reason    string
+	status    int
+	challenge string // the error of the WWW-Authenticate header (RFC 6750), if any
+	message   string
+	retry     string // Retry-After, in seconds, if trying again later can work
+	guess     bool
+}
+
+// denialFor decides it. The lockout keys on an address, and everybody behind one office's
+// proxy shares one, so what counts is only what guessing looks like: a credential nobody
+// vouches for. None of these is a guess:
+//
+//   - a request with no credential: a dashboard before anyone signed in. The per-IP rate
+//     limiter bounds the volume;
+//   - a role too low, or none at all: an authorization miss by somebody the instance knows;
+//   - a credential that expired. A tab left open goes on asking with it, and used to lock
+//     its whole office out within minutes;
+//   - a genuine token that is not valid yet, because this machine's clock runs behind;
+//   - a token that cannot be checked because the identity provider does not answer. During
+//     its outage every signed-in user would otherwise count as an attacker.
+//
+// The answer says which it was. It tells a guesser nothing: each needs a signature or a
+// token that was right to begin with.
+func denialFor(known bool, why refusal, presented bool) denial {
+	switch {
+	case known:
+		return denial{reason: "insufficient_role", status: http.StatusForbidden, challenge: "insufficient_scope",
+			message: "forbidden: signed in, but this account has no role that allows it"}
+	case !presented:
+		return denial{reason: "missing_credential", status: http.StatusUnauthorized,
+			message: "unauthorized: no bearer token was sent"}
+	case why == refusedExpired:
+		return denial{reason: "expired_credential", status: http.StatusUnauthorized, challenge: "invalid_token",
+			message: "unauthorized: this credential has expired"}
+	case why == refusedEarly:
+		return denial{reason: "early_credential", status: http.StatusUnauthorized, challenge: "invalid_token",
+			message: "unauthorized: this credential is not valid yet: this instance's clock is behind its issuer's"}
+	case why == refusedNoTenant:
+		return denial{reason: "no_tenant", status: http.StatusForbidden, challenge: "insufficient_scope",
+			message: "forbidden: the token names no tenant, and this instance serves several"}
+	case why == refusedUnverified:
+		return denial{reason: "unverified_credential", status: http.StatusServiceUnavailable, retry: "30",
+			message: "the identity provider's signing keys could not be fetched, so this token cannot be checked now"}
+	}
+	return denial{reason: "invalid_credential", status: http.StatusUnauthorized, challenge: "invalid_token", guess: true,
+		message: "unauthorized: this credential was not accepted"}
+}
+
+func (d denial) write(w http.ResponseWriter) {
+	if d.status != http.StatusServiceUnavailable {
+		c := `Bearer realm="perspectivegraph"`
+		if d.challenge != "" {
+			c += `, error="` + d.challenge + `"`
+		}
+		w.Header().Set("WWW-Authenticate", c)
+	}
+	if d.retry != "" {
+		w.Header().Set("Retry-After", d.retry)
+	}
+	refuse(w, d.status, d.reason, d.message)
 }
 
 // ── anonymous read-only access ──────────────────────────────────────
@@ -400,14 +523,14 @@ func (a *Anonymous) Authenticate(r *http.Request) (Principal, bool) {
 	return Principal{Subject: AnonymousSubject, Role: a.role, Tenant: DefaultTenant}, true
 }
 
-func unauthorized(w http.ResponseWriter, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusUnauthorized)
-	_, _ = w.Write([]byte(`{"errors":[{"message":"unauthorized: ` + msg + `"}]}`))
+func tooManyRequests(w http.ResponseWriter) {
+	refuse(w, http.StatusTooManyRequests, "locked", "too many failed attempts - temporarily locked out")
 }
 
-func tooManyRequests(w http.ResponseWriter) {
+// refuse answers with an error body of GraphQL's shape, which every client of the API reads.
+// code and msg are this package's own words, never a caller's text.
+func refuse(w http.ResponseWriter, status int, code, msg string) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusTooManyRequests)
-	_, _ = w.Write([]byte(`{"errors":[{"message":"too many failed attempts - temporarily locked out"}]}`))
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(`{"errors":[{"message":"` + msg + `","extensions":{"code":"` + code + `"}}]}`))
 }

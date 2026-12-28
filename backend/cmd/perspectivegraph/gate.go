@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/luiacuaniello/perspectivegraph/internal/auth"
+	"github.com/luiacuaniello/perspectivegraph/internal/impact"
 	"github.com/luiacuaniello/perspectivegraph/internal/ingestion"
+	"github.com/luiacuaniello/perspectivegraph/internal/ingestion/terraform"
 )
 
 // The exit codes are the whole interface: a CI runner reads them, not the prose.
@@ -61,6 +63,20 @@ type gateVerdict struct {
 	// still a real path, so BLOCKED survives - but "no path" on partial data is not
 	// clean, it is unknown, and it is reported as such.
 	Incomplete string `json:"incomplete,omitempty"`
+	// Advice is what settles an unknown verdict, for whoever reads it as JSON.
+	Advice string `json:"advice,omitempty"`
+
+	// What the advice on an unknown verdict goes by in local mode, which knows it: the part
+	// of the reason that is about the estate, not the change, and of that, what says that the
+	// account read live is not the plan's; the notes outside the plan, all of them; and
+	// whether a report was given, and an account read live.
+	local         bool
+	reported      bool
+	unread, other string
+	outside       []string
+	readLive      bool
+	// And in server mode: whether the report's account was left for the report to say.
+	unnamed bool
 }
 
 type gatePath struct {
@@ -104,12 +120,12 @@ func runGate(args []string) error {
 	awsRegion := fs.String("aws-region", "", "local mode: read the estate live from this AWS region (read-only)")
 	awsRole := fs.String("aws-role", "", "local mode: cross-account read-only role to assume for -aws-region")
 	var reports reportFlag
-	fs.Var(&reports, "reports", "local mode: repeatable scanner report as source=path (e.g. -reports trivy=t.json -reports semgrep=s.json)")
+	fs.Var(&reports, "reports", "local mode: repeatable scanner report as source=path (e.g. -reports trivy=t.json -reports semgrep=s.json). Each Terraform plan is read by itself: what one names and only another holds counts as outside it")
 	slug := fs.String("slug", os.Getenv("GITHUB_REPOSITORY"), "repository, \"owner/name\"")
 	sha := fs.String("sha", os.Getenv("GITHUB_SHA"), "commit SHA under test")
 	pr := fs.Int("pr", 0, "pull-request number, if any")
 	repo := fs.String("repo", "", "repository identity for reports that carry file paths but not the repo (defaults to -slug)")
-	account := fs.String("account", "", "the AWS account the report describes, for reports whose identifiers are unique only within one account (a Terraform plan's instances). A plan names its account through the ARNs it holds; this is for one that names none")
+	account := fs.String("account", "", "the AWS account the report describes, for reports whose identifiers are unique only within one account (a Terraform plan's instances). A plan is of the account its resources are in, by their ARNs, or by the role its provider assumes or the aws_caller_identity it reads; this is for one that shows none of these, which in local mode is else taken to be of the account read, or of the estate's")
 	cluster := fs.String("cluster", "", "the Kubernetes cluster the report describes, as the estate's dumps of it were ingested (?cluster=). Kubernetes names repeat across clusters, so the change meets the estate only under the same name")
 	ingest := fs.String("ingest", envOr("INGEST_URL", "http://localhost:8081"), "ingest base URL")
 	api := fs.String("api", envOr("API_URL", "http://localhost:8080"), "API base URL")
@@ -144,8 +160,13 @@ func runGate(args []string) error {
 			return fmt.Errorf("-persist does not apply to -source %s: a plan describes what is not deployed yet, and is never written into the live graph", *source)
 		}
 	}
-	if len(baseReports) > 0 && !*local {
-		return errors.New("-base-reports is for local mode: a server compares with the estate it already holds")
+	if !*local {
+		switch {
+		case len(baseReports) > 0 || *estate != "" || *awsRegion != "" || *awsRole != "":
+			return errors.New("-base-reports, -estate, -aws-region and -aws-role are for local mode (-local): a server compares with the estate it already holds")
+		case len(reports) > 0:
+			return errors.New("-reports is for local mode (-local): a server is sent one report, -report")
+		}
 	}
 	for _, b := range baseReports {
 		if b.path == "-" {
@@ -236,7 +257,7 @@ func serverVerdict(o serverOpts, log io.Writer) (gateVerdict, error) {
 		attr = "commit"
 	}
 	if attr == "diff" {
-		v, err := postImpact(o.client, o.api, o.source, o.slug, o.sha, o.repo, o.cluster, o.account, o.pr, o.token, o.report)
+		v, err := postImpact(o)
 		switch {
 		case errors.Is(err, errNoImpact):
 			// An engine older than 1.22 has no comparison to offer. Falling back keeps the
@@ -247,7 +268,7 @@ func serverVerdict(o serverOpts, log io.Writer) (gateVerdict, error) {
 			return gateVerdict{}, err
 		default:
 			if o.persist {
-				if _, err := postGateReport(o.client, o.ingest, o.source, o.slug, o.sha, o.repo, o.cluster, o.pr, o.token, o.secret, o.report); err != nil {
+				if _, err := postGateReport(o); err != nil {
 					// The verdict stands - it was computed without the report in the graph -
 					// but whoever asked for the write must hear that it did not happen.
 					fmt.Fprintf(log, "gate: the verdict stands, but -persist failed: %v\n", err)
@@ -259,10 +280,13 @@ func serverVerdict(o serverOpts, log io.Writer) (gateVerdict, error) {
 		}
 	}
 
-	// The freshness floor. `analysed` is answered from the graph and `criticalPaths`
-	// from the last analyzer pass, so a commit can be present while the paths still
-	// describe the estate as it was before it arrived - which reads as zero. Requiring a
-	// pass strictly newer than our own ingest closes that gap.
+	// The freshness floor. A report can reach the graph as several messages, and a pass
+	// that read the graph between them saw part of it: the commit is `analysed`, and the
+	// paths describe only what had landed - possibly the clean part. Requiring a pass that
+	// read the graph after the last of our report was applied closes that. Against an
+	// older engine it also closes a wider gap: that one answered `analysed` from the live
+	// graph and dated a pass when it ended, so the paths could predate the commit
+	// entirely.
 	//
 	// It only applies when we ingested. On a steady graph the analyzer skips recomputing
 	// for up to ten ticks, so in poll-only mode a floor would time out on a verdict that
@@ -270,7 +294,7 @@ func serverVerdict(o serverOpts, log io.Writer) (gateVerdict, error) {
 	var floor time.Time
 	if o.report != nil {
 		floor = time.Now().UTC()
-		batch, err := postGateReport(o.client, o.ingest, o.source, o.slug, o.sha, o.repo, o.cluster, o.pr, o.token, o.secret, o.report)
+		batch, err := postGateReport(o)
 		if err != nil {
 			return gateVerdict{}, err
 		}
@@ -309,30 +333,30 @@ var errNoImpact = errors.New("the engine has no /gate/impact")
 // report goes to POST /gate/impact with the same parameters the ingest webhook takes, and
 // the answer is the verdict. The API authenticates it with the bearer token; nothing is
 // written, so it needs no ingest signature.
-func postImpact(client *http.Client, base, source, slug, sha, repo, cluster, account string, pr int, token string, body []byte) (gateVerdict, error) {
-	q := url.Values{"source": {source}, "slug": {slug}, "sha": {sha}}
-	if repo != "" {
-		q.Set("repo", repo)
+func postImpact(o serverOpts) (gateVerdict, error) {
+	q := url.Values{"source": {o.source}, "slug": {o.slug}, "sha": {o.sha}}
+	if o.repo != "" {
+		q.Set("repo", o.repo)
 	}
-	if account != "" {
-		q.Set("account", account)
+	if o.account != "" {
+		q.Set("account", o.account)
 	}
-	if cluster != "" {
-		q.Set("cluster", cluster)
+	if o.cluster != "" {
+		q.Set("cluster", o.cluster)
 	}
-	if pr > 0 {
-		q.Set("pr", strconv.Itoa(pr))
+	if o.pr > 0 {
+		q.Set("pr", strconv.Itoa(o.pr))
 	}
-	endpoint := strings.TrimSuffix(base, "/") + "/gate/impact?" + q.Encode()
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	endpoint := strings.TrimSuffix(o.api, "/") + "/gate/impact?" + q.Encode()
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(o.report))
 	if err != nil {
 		return gateVerdict{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if o.token != "" {
+		req.Header.Set("Authorization", "Bearer "+o.token)
 	}
-	resp, err := client.Do(req)
+	resp, err := o.client.Do(req)
 	if err != nil {
 		return gateVerdict{}, fmt.Errorf("POST /gate/impact: %w", err)
 	}
@@ -350,6 +374,7 @@ func postImpact(client *http.Client, base, source, slug, sha, repo, cluster, acc
 	if err := json.Unmarshal(rb, &v); err != nil {
 		return gateVerdict{}, fmt.Errorf("decode the gate's answer: %w", err)
 	}
+	v.unnamed = o.account == ""
 	return v, nil
 }
 
@@ -365,6 +390,9 @@ func isJSONError(b []byte) bool {
 // than a second gate with its own opinions about what blocks a build.
 func reportAndExit(v gateVerdict, slug, sha string, maxCritical int, allowUnknown, asJSON bool) {
 	if asJSON {
+		if v.unknown(maxCritical) {
+			_, v.Advice = v.unsettled()
+		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(v); err != nil {
@@ -376,7 +404,7 @@ func reportAndExit(v gateVerdict, slug, sha string, maxCritical int, allowUnknow
 	}
 
 	switch {
-	case !v.Analysed, v.Incomplete != "" && v.CriticalPaths <= maxCritical:
+	case v.unknown(maxCritical):
 		if allowUnknown {
 			fmt.Fprintln(os.Stderr, "gate: UNKNOWN, passing anyway because -allow-unknown was set")
 			os.Exit(gateExitClean)
@@ -386,6 +414,24 @@ func reportAndExit(v gateVerdict, slug, sha string, maxCritical int, allowUnknow
 		os.Exit(gateExitBlocked)
 	}
 	os.Exit(gateExitClean)
+}
+
+// shownOutside are the notes outside the plan that a verdict's reason shows, and whether
+// it holds more than it shows (impact.IncompleteReason).
+func shownOutside(reason string) (notes []string, more bool) {
+	_, rest, ok := strings.Cut(reason, impact.OutsideThePlan+" - ")
+	if !ok {
+		return nil, false
+	}
+	rest, _, _ = strings.Cut(rest, "; "+impact.ByNoFeed+" - ")
+	for _, n := range strings.Split(rest, "; ") {
+		if strings.HasPrefix(n, "and ") && strings.HasSuffix(n, " more") {
+			more = true
+			continue
+		}
+		notes = append(notes, n)
+	}
+	return notes, more
 }
 
 func shortSHA(sha string) string {
@@ -408,31 +454,31 @@ func readGateReport(path string, stdin []byte) ([]byte, error) {
 
 // postGateReport sends the report to /ingest/{source} with the pull request's identity in
 // the query string, which is what stamps repo_slug and commit_sha onto the asset node and
-// so makes the commit findable later.
-// postGateReport sends a report to ingest and returns the batch id the engine gave it -
+// so makes the commit findable later. It returns the batch id the engine gave the report -
 // empty from an engine too old to track batches.
-func postGateReport(client *http.Client, base, source, slug, sha, repo, cluster string, pr int, token, secret string, body []byte) (string, error) {
-	q := url.Values{"slug": {slug}, "sha": {sha}}
-	if repo != "" {
-		q.Set("repo", repo)
+func postGateReport(o serverOpts) (string, error) {
+	q := url.Values{"slug": {o.slug}, "sha": {o.sha}}
+	if o.repo != "" {
+		q.Set("repo", o.repo)
 	}
-	if cluster != "" {
-		q.Set("cluster", cluster)
+	if o.cluster != "" {
+		q.Set("cluster", o.cluster)
 	}
-	if pr > 0 {
-		q.Set("pr", strconv.Itoa(pr))
+	if o.pr > 0 {
+		q.Set("pr", strconv.Itoa(o.pr))
 	}
-	endpoint := strings.TrimSuffix(base, "/") + "/ingest/" + url.PathEscape(source) + "?" + q.Encode()
+	path := "/ingest/" + url.PathEscape(o.source)
+	endpoint := strings.TrimSuffix(o.ingest, "/") + path + "?" + q.Encode()
 
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(o.report))
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if o.token != "" {
+		req.Header.Set("Authorization", "Bearer "+o.token)
 	}
-	if secret != "" {
+	if o.secret != "" {
 		// v2 alone: it covers the timestamp, the path and the commit parameters. A v1
 		// signature beside it - the body alone - used to keep an engine older than 1.20
 		// accepting the report, and left every report carrying what a captured one could be
@@ -440,17 +486,17 @@ func postGateReport(client *http.Client, base, source, slug, sha, repo, cluster 
 		// any time and for any commit.
 		ts := time.Now().Unix()
 		req.Header.Set(auth.TimestampHeader, strconv.FormatInt(ts, 10))
-		req.Header.Set(auth.SignatureV2Header, auth.SignV2(secret, ts, http.MethodPost, "/ingest/"+url.PathEscape(source), q, body))
+		req.Header.Set(auth.SignatureV2Header, auth.SignV2(o.secret, ts, http.MethodPost, path, q, o.report))
 	}
 
-	resp, err := client.Do(req)
+	resp, err := o.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("POST /ingest/%s: %w", source, err)
+		return "", fmt.Errorf("POST /ingest/%s: %w", o.source, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	rb, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("POST /ingest/%s returned %d: %s", source, resp.StatusCode, strings.TrimSpace(string(rb)))
+		return "", fmt.Errorf("POST /ingest/%s returned %d: %s", o.source, resp.StatusCode, strings.TrimSpace(string(rb)))
 	}
 	var accepted struct {
 		Batch string `json:"batch"`
@@ -579,48 +625,150 @@ func fetchVerdict(client *http.Client, base, token, slug, sha string) (gateVerdi
 	return out.Data.PRVerdict, nil
 }
 
+// unknown reports whether the verdict is neither clean nor blocked: nobody analysed the
+// change, or part of what it was judged against, or of the change, is not known. A route
+// found all the same is a route - but for the per-commit rule's, where a verdict that is not
+// this report's yet may list those of an earlier one.
+func (v gateVerdict) unknown(maxCritical int) bool {
+	if v.CriticalPaths > maxCritical && (v.Analysed || v.Attribution == "diff") {
+		return false
+	}
+	return !v.Analysed || v.Incomplete != ""
+}
+
+// unsettled says why a verdict is unknown, line by line, and what would settle it.
+func (v gateVerdict) unsettled() (why []string, advice string) {
+	change := strings.TrimPrefix(strings.TrimPrefix(v.Incomplete, v.unread), "; ")
+	afterApply := strings.Contains(change, impact.KnownAfterApply+" - ")
+	beyond := strings.Contains(change, impact.OutsideThePlan+" - ")
+	unfed := strings.Contains(change, impact.ByNoFeed+" - ")
+	switch {
+	case !v.Analysed && v.local && !v.reported && change == "":
+		return []string{"No report was given, so there was nothing to judge."}, "Pass the report of this change with -report"
+	// A plan may hold no asset, only what others are reached through: what it leaves
+	// unknown then says why. And a comparison is of the report itself: it was read.
+	case !v.Analysed && !afterApply && !beyond && !unfed && (v.local || v.Attribution == "diff"):
+		return []string{"The report was read and holds nothing the gate places in the graph, so there was nothing to judge."},
+			"Check that it is the report of this change"
+	case !v.Analysed && !afterApply && !beyond && !unfed:
+		return []string{"Nothing carrying this commit reached the engine, so nobody analysed it."},
+			"Check that the scan ran and that the ingest URL, the HMAC secret and the -slug/-sha values are the ones this engine expects"
+	case !afterApply && !beyond && !unfed:
+		// Not clean: the engine found no route, but it did not see the whole estate, and
+		// a route through the part it could not read looks exactly like no route at all.
+		return []string{"The estate was read only in part, so \"no attack path\" cannot be trusted:", v.Incomplete}, advise(v.access())
+	}
+	var fixes []string
+	if v.unread != "" {
+		why = append(why, "The estate was read only in part: "+v.unread)
+		fixes = v.access()
+	}
+	// What a plan cannot say: a policy built from a resource it also creates exists only
+	// once that resource does, and a security group it opens may hold instances it does
+	// not describe.
+	of := "Part of the change is "
+	if !afterApply && !beyond {
+		of = "Part of what the change reaches is "
+	}
+	why = append(why, of+change+", so \"no attack path\" cannot be trusted.")
+	byHand := false
+	if beyond {
+		// A live read settles what the account holds, not a network interface the plan
+		// does not describe or an instance outside it: those are listed either way. And
+		// there is what neither settles, a launch template or a bucket's policy.
+		notes, more := v.outside, false
+		if !v.local { // the notes its reason shows
+			notes, more = shownOutside(change)
+		}
+		live, interfaces, rest := more, false, false
+		for _, n := range notes {
+			switch {
+			case terraform.LiveReadSettles(n):
+				live = true
+			case terraform.AboutAnInterface(n):
+				interfaces = true
+			default:
+				rest = true
+			}
+		}
+		switch {
+		case live && !v.local:
+			fixes = append(fixes, "judge the plan in local mode with the account read (-local -aws-region), so it meets what it does not describe")
+			if v.unnamed {
+				fixes = append(fixes, "if its resources are all new, say which account it is of (-account)")
+			}
+		case live && !v.readLive:
+			fixes = append(fixes, "read the account as well (-aws-region), so the plan meets what it does not describe")
+		}
+		if interfaces {
+			fixes = append(fixes, "a live read settles neither the network interfaces nor the instances listed above: describe the interfaces with a data source read while planning, and manage the instances in the configuration")
+		}
+		byHand = rest || live && v.local && v.readLive && v.other == ""
+	}
+	if unfed && v.local {
+		fixes = append(fixes, "add the feed that describes what is missing to the estate (-estate)")
+	} else if unfed {
+		fixes = append(fixes, "connect the feed that describes what is missing to the engine")
+	}
+	if afterApply {
+		fixes = append(fixes, "plan again once what it refers to exists")
+	}
+	switch {
+	case len(fixes) == 0:
+		fixes = append(fixes, "check by hand what is listed above")
+	case byHand:
+		fixes = append(fixes, "check the rest by hand")
+	}
+	return why, advise(fixes) + ", or pass -allow-unknown"
+}
+
+// access is what gives the gate the part of the estate it could not read.
+func (v gateVerdict) access() []string {
+	var out []string
+	if v.other != "" {
+		out = append(out, "read the account the plan changes (-aws-role takes a read-only role in it), or give -account if it is the one read")
+	}
+	if v.unread != v.other || v.other == "" {
+		out = append(out, "fix the estate access and run it again")
+	}
+	return out
+}
+
+// advise writes what settles a verdict as one sentence.
+func advise(fixes []string) string {
+	s := strings.Join(fixes, "; ")
+	return strings.ToUpper(s[:1]) + s[1:]
+}
+
 // printGateVerdict says what was decided and, when it blocks, what it blocked on. A gate
 // that only reports that it blocked sends the engineer hunting; naming the route it found
 // is the difference between a useful gate and an obstacle.
 func printGateVerdict(w io.Writer, v gateVerdict, slug, sha string, maxCritical int) {
+	found := fmt.Sprintf("%d critical attack path(s) run through this commit", v.CriticalPaths)
 	switch {
-	case !v.Analysed:
+	case v.Attribution == "diff" && v.Recorded:
+		found = fmt.Sprintf("%d critical attack path(s) count against this change", v.CriticalPaths)
+	case v.Attribution == "diff":
+		found = fmt.Sprintf("this change opens or worsens %d critical attack path(s)", v.CriticalPaths)
+	}
+	switch {
+	case v.unknown(maxCritical):
+		why, advice := v.unsettled()
 		fmt.Fprintf(w, "UNKNOWN  %s@%s\n", slug, shortSHA(sha))
-		fmt.Fprintln(w, "  Nothing carrying this commit reached the engine, so nobody analysed it.")
-		fmt.Fprintln(w, "  This is NOT a clean result. Check that the scan ran and that the ingest URL,")
-		fmt.Fprintln(w, "  the HMAC secret and the -slug/-sha values are the ones this engine expects.")
-	case v.Incomplete != "" && v.CriticalPaths <= maxCritical:
-		// Not clean: the engine found no route, but it did not see the whole estate, and
-		// a route through the part it could not read looks exactly like no route at all.
-		fmt.Fprintf(w, "UNKNOWN  %s@%s\n", slug, shortSHA(sha))
-		afterApply := strings.Contains(v.Incomplete, "known only after apply")
-		beyond := strings.Contains(v.Incomplete, "outside the plan")
-		if !afterApply && !beyond {
-			fmt.Fprintf(w, "  The estate was read only in part, so \"no attack path\" cannot be trusted:\n  %s\n", v.Incomplete)
-			fmt.Fprintln(w, "  This is NOT a clean result. Fix the estate access and run it again.")
-			break
+		for _, line := range why {
+			fmt.Fprintf(w, "  %s\n", line)
 		}
-		// What a plan cannot say: a policy built from a resource it also creates exists only
-		// once that resource does, and a security group it opens may hold instances it does
-		// not describe.
-		fmt.Fprintf(w, "  Part of the change is %s, so \"no attack path\" cannot be trusted.\n", v.Incomplete)
-		var fixes []string
-		if beyond {
-			fixes = append(fixes, "read the account as well (-aws-region), so the plan meets the network it does not describe")
+		if v.CriticalPaths > 0 {
+			fmt.Fprintf(w, "  Of what is known, %s, and -max-critical lets %d through:\n", found, maxCritical)
+			printPaths(w, v.Paths)
 		}
-		if afterApply {
-			fixes = append(fixes, "plan again once what it refers to exists")
-		}
-		fixes[0] = strings.ToUpper(fixes[0][:1]) + fixes[0][1:]
-		fmt.Fprintf(w, "  This is NOT a clean result. %s, or pass -allow-unknown.\n", strings.Join(fixes, "; "))
-	case v.CriticalPaths > maxCritical && v.Attribution == "diff" && !v.Recorded:
-		fmt.Fprintf(w, "BLOCKED  %s@%s: this change opens or worsens %d critical attack path(s)\n", slug, shortSHA(sha), v.CriticalPaths)
-		printPaths(w, v.Paths)
-	case v.CriticalPaths > maxCritical && v.Attribution == "diff":
-		fmt.Fprintf(w, "BLOCKED  %s@%s: %d critical attack path(s) count against this change\n", slug, shortSHA(sha), v.CriticalPaths)
-		printPaths(w, v.Paths)
+		fmt.Fprintf(w, "  This is NOT a clean result. %s.\n", advice)
 	case v.CriticalPaths > maxCritical:
-		fmt.Fprintf(w, "BLOCKED  %s@%s: %d critical attack path(s) run through this commit\n", slug, shortSHA(sha), v.CriticalPaths)
+		fmt.Fprintf(w, "BLOCKED  %s@%s: %s\n", slug, shortSHA(sha), found)
+		printPaths(w, v.Paths)
+	case v.CriticalPaths > 0:
+		// The limit lets it pass, and here is where a team learns that there is one more.
+		fmt.Fprintf(w, "CLEAN    %s@%s: analysed, %s, and -max-critical lets %d through\n", slug, shortSHA(sha), found, maxCritical)
 		printPaths(w, v.Paths)
 	case v.Attribution == "diff":
 		fmt.Fprintf(w, "CLEAN    %s@%s: analysed, this change opens or worsens no critical attack path\n", slug, shortSHA(sha))

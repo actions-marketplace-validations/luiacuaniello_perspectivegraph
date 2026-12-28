@@ -640,6 +640,9 @@
         },
         "exportSigningKey": {
           "type": "string"
+        },
+        "sealExisting": {
+          "type": "boolean"
         }
       }
     },
@@ -775,6 +778,9 @@
     "auditRetention": {
       "type": "string"
     },
+    "auditReadsWindow": {
+      "type": "string"
+    },
     "disruptionBudget": {
       "type": "object",
       "additionalProperties": false,
@@ -812,6 +818,14 @@
         },
         "sweep": {
           "type": "boolean"
+        },
+        "store": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "age",
+            "tables"
+          ]
         }
       }
     },
@@ -916,6 +930,49 @@
           "type": "string"
         },
         "webhookFormat": {
+          "type": "string"
+        }
+      }
+    },
+    "tracing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": {
+          "type": "string"
+        },
+        "tracesEndpoint": {
+          "type": "string"
+        },
+        "headers": {
+          "type": "string"
+        },
+        "protocol": {
+          "type": "string",
+          "enum": [
+            "",
+            "http/protobuf"
+          ]
+        },
+        "serviceName": {
+          "type": "string"
+        },
+        "sampler": {
+          "type": "string",
+          "enum": [
+            "",
+            "always_on",
+            "always_off",
+            "traceidratio",
+            "parentbased_always_on",
+            "parentbased_always_off",
+            "parentbased_traceidratio"
+          ]
+        },
+        "samplerArg": {
+          "type": "string"
+        },
+        "resourceAttributes": {
           "type": "string"
         }
       }

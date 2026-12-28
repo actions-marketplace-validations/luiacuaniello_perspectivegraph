@@ -18,9 +18,12 @@ next section lists what changes when real findings go into the graph.
 **Secrets.** A setting marked *secret* below also accepts `<KEY>_FILE`: the path of a file
 holding the value, so it never enters the process environment, where `docker inspect`,
 `/proc/<pid>/environ` and crash dumps can read it. Under Compose,
-[`docker-compose.secrets.yml`](../../docker-compose.secrets.yml) mounts them; under Helm,
-`secrets.existingSecret` names a Secret you manage. A `_FILE` that is set but unreadable stops
-the backend at startup rather than leaving it without the credential.
+[`docker-compose.vm.yml`](../../docker-compose.vm.yml) mounts the credentials
+`make prod-init` generates that way, and
+[OPERATIONS](../OPERATIONS.md#keeping-secrets-out-of-the-environment) shows how to mount one,
+in a stack of your own too; under Helm, `secrets.existingSecret` names a Secret you manage. A
+`_FILE` that is set but unreadable stops the backend at startup rather than leaving it
+without the credential.
 
 **Compose recipes.** A few variables are read by the compose files themselves rather than by
 the backend:
@@ -44,7 +47,7 @@ setting. The rest are not enforced, and the
 |---|---|---|
 | API authentication | `API_TOKENS`, or `OIDC_JWKS_URL` + `OIDC_ISSUER` + `OIDC_AUDIENCE` | required |
 | Ingest authentication | `INGEST_HMAC_SECRET` or `INGEST_HMAC_SECRETS` | required |
-| A database it can reach | `POSTGRES_*` or `POSTGRES_DSN`, with Apache AGE | required: no fallback to an in-memory graph |
+| A database it can reach | `POSTGRES_*` or `POSTGRES_DSN` | required: no fallback to an in-memory graph |
 | Encryption in transit | `TLS_CERT_FILE` + `TLS_KEY_FILE` (or TLS at the proxy), `POSTGRES_SSLMODE=verify-full`, `NATS_TLS_*` | recommended |
 | NATS credentials | `NATS_USER` + `NATS_PASSWORD` for a NATS you run yourself (the chart's has them) | recommended |
 | State that survives a restart | `GOVERNANCE_BACKEND=postgres`, or the `*_PATH` settings on a volume; `AUDIT_LOG_PATH`, `AUDIT_RETENTION` | recommended |
@@ -59,11 +62,11 @@ the chart value that sets it.
 
 | Setting | What it does |
 |---|---|
-| `PG_ENV`<br>Default: `demo`<br>Helm: `backend.env` | `production` makes startup refuse an open API, open ingestion and a missing database (see above). It only ever adds checks, so it is safe anywhere that is not a demo. |
+| `PG_ENV`<br>Default: `demo`<br>Helm: `backend.env`, default `production` | `production` makes startup refuse an open API, open ingestion and a missing database (see above). It only ever adds checks, so it is safe anywhere that is not a demo. The Helm chart runs it by default, and refuses to render until the API credential and the ingest secret have a source; `demo` there has to be asked for by name. |
 
 ## Database: PostgreSQL + Apache AGE
 
-The graph lives in PostgreSQL with the Apache AGE extension. [Operations](../OPERATIONS.md#3-the-database-postgresql--apache-age) says where you can get one; most managed services do not offer AGE.
+The graph lives in PostgreSQL: in plain tables, which any PostgreSQL can hold - RDS, Aurora, Cloud SQL and AlloyDB included, none of which offers AGE - or in the Apache AGE extension, deprecated since 1.44.0 and removed in 2.0.0. [Operations](../OPERATIONS.md#3-the-database-postgresql--apache-age) has the matrix, and [Upgrading](../UPGRADING.md#plain-tables-are-the-default-and-apache-age-is-deprecated) how a graph moves from AGE to plain tables.
 
 With `postgres.cloudnativepg.enabled`, the chart sets these itself: the host is the
 operator's `-rw` Service, the password comes from the Secret the operator generates, the
@@ -79,14 +82,16 @@ mode is `verify-full`, and libpq's own `PGSSLROOTCERT` points the driver at the 
 | `POSTGRES_DB`<br>Default: `perspectivegraph`<br>Helm: `postgres.auth.database` | The database name. |
 | `POSTGRES_SSLMODE`<br>Default: `disable`<br>Helm: `postgres.sslMode` | libpq `sslmode`. The bundled Postgres has no TLS; for an external one use `require`, or `verify-full` to check the server's certificate too. |
 | `POSTGRES_DSN`<br>Default: built from the keys above<br>Helm: `postgres.dsn` | *Secret.* A full libpq connection string. When set, the six keys above are ignored; use it for what they cannot say, such as `sslrootcert`. |
-| `AGE_GRAPH_NAME`<br>Default: `perspective`<br>Helm: `postgres.graph` | The AGE graph, created on startup. |
-| `GRAPH_STRICT`<br>Default: `false`<br>Helm: `backend.graphStrict` | Refuse to start when AGE is unreachable, instead of falling back to an in-memory graph that a restart loses. `PG_ENV=production` does the same. |
+| `GRAPH_STORE`<br>Default: `auto`<br>Helm: `graph.store` | Where the graph is kept: `tables`, `age` (deprecated: 2.0.0 removes it), or `auto`, which goes by where the install's graphs are - in Apache AGE while AGE holds any of them and the plain tables none, in plain tables otherwise, a new install's included, even where AGE is installed. It decides for the whole install, not tenant by tenant, and refuses to start when both stores hold graphs of it: name the store. The backend refuses to open a tenant's graph in one store while the other holds it: copy it over first, with `perspectivegraph copy-graph`. |
+| `AGE_GRAPH_NAME`<br>Default: `perspective`<br>Helm: `postgres.graph` | The graph's name: the schema `tables_<name>` for plain tables, or the AGE graph; either is created on startup. Another tenant's graph is `<name>_<tenant>`. |
+| `GRAPH_STRICT`<br>Default: `false`<br>Helm: `backend.graphStrict` | Refuse to start when the graph store cannot be opened, instead of falling back to an in-memory graph that a restart loses. `PG_ENV=production` does the same. |
 
 ## Event bus: NATS JetStream
 
 | Setting | What it does |
 |---|---|
-| `NATS_URL`<br>Default: `nats://localhost:4222`<br>Helm: `nats.externalUrl` | The chart uses its own NATS unless `nats.enabled=false`. Use `tls://` for a NATS that speaks TLS. |
+| `NATS_URL`<br>Default: `nats://localhost:4222`<br>Helm: `nats.externalUrl` | The chart uses its own NATS unless `nats.enabled=false`. Docker Compose runs the bus inside the backend instead (`NATS_EMBEDDED_DIR`); to use a NATS of your own there, set this and an empty `NATS_EMBEDDED_DIR=`. Use `tls://` for a NATS that speaks TLS. |
+| `NATS_EMBEDDED_DIR`<br>Default: none<br>Helm: none, the chart runs NATS | Runs the bus inside the backend instead of connecting to one, keeping its stream, its dead letters and the merge gate's batch records in this directory. The directory must outlive the process: an event accepted before a restart is applied after it only if it is still there. Docker Compose sets `/var/lib/perspectivegraph/nats`, on the backend's volume, and `make run-backend` `.data/nats`. One process only - replicas need a NATS server they share. `NATS_URL` must be unset, or startup refuses both; nothing listens, so the `NATS_USER`, `NATS_PASSWORD` and `NATS_TLS_*` settings have nothing to apply to. |
 | `NATS_STREAM`<br>Default: `PERSPECTIVE`<br>Helm: `nats.stream` | The JetStream stream the events go through. |
 | `NATS_SUBJECT`<br>Default: `perspective.events.*`<br>Helm: `nats.subject` | The subjects the stream carries. |
 | `NATS_MAX_AGE`<br>Default: `168h`<br>Helm: `nats.maxAge` | How long an unprocessed or dead-lettered event is kept. A handled event leaves at once, so this bounds a backlog, not a history. |
@@ -106,10 +111,29 @@ mode is `verify-full`, and libpq's own `PGSSLROOTCERT` points the driver at the 
 | `TLS_KEY_FILE`<br>Default: none<br>Helm: `backend.tls.secretName` | The key for `TLS_CERT_FILE`. |
 | `METRICS_ADDR`<br>Default: none<br>Helm: `backend.metricsAddr` | Moves Prometheus `/metrics` off the API port. Recommended in production: some series carry a `tenant` label, so on a reachable API port anyone can list the tenants. |
 | `CORS_ALLOWED_ORIGINS`<br>Default: `http://localhost:5173,http://localhost:3000`<br>Helm: `backend.corsAllowedOrigins` | Browser origins allowed to call the API. Set your dashboard's origin in production; an empty value allows none, `*` allows any. |
-| `TRUSTED_PROXY_CIDRS`<br>Default: none<br>Helm: `backend.trustedProxyCidrs` | The proxies in front of the backend, whose `X-Forwarded-For` is believed. Set it behind a proxy, or every request looks like the proxy's and one attacker's failed logins lock everyone out. Leave it empty without one. |
+| `TRUSTED_PROXY_CIDRS`<br>Default: none<br>Helm: `backend.trustedProxyCidrs` | The proxies in front of the backend, whose `X-Forwarded-For` is believed; the dashboard's own nginx is one. Set it behind a proxy, or every request looks like the proxy's and one attacker's guesses lock everyone out. Leave it empty without one. |
 | `GRAPHQL_INTROSPECTION`<br>Default: follows authentication<br>Helm: `backend.graphqlIntrospection` | Whether the schema can be queried: on while the API is open, off once it needs a credential. `on` or `off` overrides it. |
 | `LOG_LEVEL`<br>Default: `info`<br>Helm: `backend.logLevel` | `debug`, `info`, `warn` or `error`. |
 | `LOG_FORMAT`<br>Default: `text`<br>Helm: `backend.logFormat` | `json` for a log pipeline. |
+
+## Tracing
+
+Off until an endpoint is set. The backend then sends spans over OTLP/HTTP to a collector -
+the OpenTelemetry Collector, Jaeger, Tempo or a hosted backend. These are the OpenTelemetry
+SDK's own variables, so a platform that sets them for every workload configures this one
+too. A value the backend cannot honour stops it at startup, rather than leaving it to drop
+spans nobody sees. [Running it](running.md#tracing) says what a trace holds.
+
+| Setting | What it does |
+|---|---|
+| `OTEL_EXPORTER_OTLP_ENDPOINT`<br>Default: none<br>Helm: `tracing.endpoint` | The collector's base URL, `http://otel-collector:4318` say: spans go to its `/v1/traces`. |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`<br>Default: none<br>Helm: `tracing.tracesEndpoint` | The traces URL in full, used as given. It wins over the base URL. |
+| `OTEL_EXPORTER_OTLP_HEADERS`<br>Default: none<br>Helm: `tracing.headers` | *Secret.* Headers sent with every export: `key=value` pairs separated by commas, the values percent-encoded. A hosted backend takes its API key here. A URL that carries credentials is refused, since every log of it would show them. |
+| `OTEL_EXPORTER_OTLP_PROTOCOL`<br>Default: `http/protobuf`<br>Helm: `tracing.protocol` | The only protocol spoken. `grpc` stops the backend at startup: point it at the collector's OTLP/HTTP port, 4318 by default. |
+| `OTEL_SERVICE_NAME`<br>Default: `perspectivegraph`<br>Helm: `tracing.serviceName` | The name a trace viewer lists the spans under. When it is empty, a `service.name` in `OTEL_RESOURCE_ATTRIBUTES` comes first. |
+| `OTEL_TRACES_SAMPLER`<br>Default: `parentbased_always_on`<br>Helm: `tracing.sampler` | Which traces are recorded. The default follows the decision of a trace that arrives with the request, and records every trace that starts here. Also `always_on`, `always_off`, `traceidratio`, `parentbased_always_off` and `parentbased_traceidratio`. A trace that is not recorded still passes its context on, decision included. |
+| `OTEL_TRACES_SAMPLER_ARG`<br>Default: `1`<br>Helm: `tracing.samplerArg` | The share of traces a `traceidratio` sampler records, from 0 to 1. It decides from the trace id, as the OpenTelemetry Go SDK does. |
+| `OTEL_RESOURCE_ATTRIBUTES`<br>Default: none<br>Helm: `tracing.resourceAttributes` | `key=value` pairs describing the process, `deployment.environment.name=production` say. |
 
 ## Authentication and access
 
@@ -118,16 +142,16 @@ mode is `verify-full`, and libpq's own `PGSSLROOTCERT` points the driver at the 
 | `API_TOKENS`<br>Default: none<br>Helm: `auth.apiTokens` | *Secret.* Bearer tokens, comma-separated, each `token:role[:tenant[:expiry[:apps]]]`; the role is `viewer`, `operator` or `admin`. A token can be stored as `sha256$<hex>` so only its hash sits at rest. [Security](security.md) has the details. |
 | `API_ANONYMOUS_ROLE`<br>Default: none<br>Helm: `auth.anonymousRole` | `viewer` publishes the instance read-only: a request with no credential gets that role instead of a 401. Writes stay admin-only. Only for data meant to be public. |
 | `API_RATE_RPS`<br>Default: `60`<br>Helm: `auth.apiRateRps` | Requests per second per client IP on the API. `0` disables the limit. |
-| `AUTH_LOCKOUT_THRESHOLD`<br>Default: `50`<br>Helm: `backend.authLockoutThreshold` | Failed logins from one IP within 5 minutes before it is locked out for 15. `0` disables it. |
-| `OIDC_JWKS_URL`<br>Default: none<br>Helm: `auth.oidc.jwksUrl` | Turns on SSO: RS256 tokens are verified against these keys. Then `OIDC_ISSUER` and `OIDC_AUDIENCE` are required, and the backend refuses to start without them. |
+| `AUTH_LOCKOUT_THRESHOLD`<br>Default: `50`<br>Helm: `backend.authLockoutThreshold` | Different wrong credentials from one IP within 5 minutes before it is locked out for 15. The same one sent again counts once, an expired one not at all. `0` disables it. |
+| `OIDC_JWKS_URL`<br>Default: none<br>Helm: `auth.oidc.jwksUrl` | Turns on SSO: tokens signed with RSA or EC keys (RS256/384/512, ES256/384/512) are verified against these. Then `OIDC_ISSUER` and `OIDC_AUDIENCE` are required, and the backend refuses to start without them. |
 | `OIDC_ISSUER`<br>Default: none<br>Helm: `auth.oidc.issuer` | The issuer the tokens must name. Required with `OIDC_JWKS_URL`. |
-| `OIDC_AUDIENCE`<br>Default: none<br>Helm: `auth.oidc.audience` | The audience the tokens must carry. Required with `OIDC_JWKS_URL`. |
+| `OIDC_AUDIENCE`<br>Default: none<br>Helm: `auth.oidc.audience` | The audience the tokens must carry. Required with `OIDC_JWKS_URL`. Most providers issue an access token for it only when asked to ([SSO login](security.md#multi-tenant-isolation--sso-login)). |
 | `OIDC_CLIENT_ID`<br>Default: none<br>Helm: `auth.oidc.clientId` | With `OIDC_AUTHORIZE_URL`, shows "Sign in with SSO" on the dashboard. Not a secret. |
 | `OIDC_AUTHORIZE_URL`<br>Default: none<br>Helm: `auth.oidc.authorizeUrl` | The IdP's authorization endpoint, where "Sign in with SSO" sends the browser. |
-| `OIDC_TOKEN_URL`<br>Default: none<br>Helm: `auth.oidc.tokenUrl` | The IdP's token endpoint. When set, the dashboard uses Authorization Code with PKCE; the IdP must allow CORS from the dashboard's origin. |
-| `OIDC_SCOPES`<br>Default: `openid profile email`<br>Helm: `auth.oidc.scopes` | The scopes the dashboard asks for at sign-in. |
+| `OIDC_TOKEN_URL`<br>Default: none<br>Helm: `auth.oidc.tokenUrl` | The IdP's token endpoint. When set, the dashboard uses Authorization Code with PKCE. The page itself calls it, so the dashboard's container reads this too, to allow the address in the page's policy, and the IdP must accept requests from the dashboard's origin ([SSO login](security.md#multi-tenant-isolation--sso-login)). |
+| `OIDC_SCOPES`<br>Default: `openid profile email`<br>Helm: `auth.oidc.scopes` | The scopes the dashboard asks for at sign-in. In Entra, add the one of the API that `OIDC_AUDIENCE` names. |
 | `OIDC_LOGOUT_URL`<br>Default: none<br>Helm: `auth.oidc.logoutUrl` | The IdP's end-session endpoint, so "Sign out" ends the IdP session too. |
-| `OIDC_GROUP_ROLES`<br>Default: none<br>Helm: `auth.oidc.groupRoles` | Maps directory groups to roles, e.g. `pg-viewers=viewer,pg-admins=admin`. Without it or a role claim, a signed-in user gets no access. |
+| `OIDC_GROUP_ROLES`<br>Default: none<br>Helm: `auth.oidc.groupRoles` | Maps directory groups to roles, e.g. `pg-viewers=viewer,pg-admins=admin`. The provider has to be told to send them ([how](security.md#choosing-between-sso-and-static-tokens)). Without it or a role claim, a signed-in user gets no access. |
 | `OIDC_DEFAULT_ROLE`<br>Default: none<br>Helm: `auth.oidc.defaultRole` | A role for every user the IdP signs in, mapped group or not. A deliberate widening, logged at startup. |
 | `OIDC_ROLE_CLAIM`<br>Default: `role`<br>Helm: `auth.oidc.roleClaim` | Claim names, for directories that namespace them (Auth0 and Entra often do). |
 | `OIDC_GROUPS_CLAIM`<br>Default: `groups`<br>Helm: `auth.oidc.groupsClaim` | The claim that lists a user's groups, read by `OIDC_GROUP_ROLES`. |
@@ -139,7 +163,7 @@ mode is `verify-full`, and libpq's own `PGSSLROOTCERT` points the driver at the 
 | Setting | What it does |
 |---|---|
 | `INGEST_HMAC_SECRET`<br>Default: none<br>Helm: `ingest.hmacSecret` | *Secret.* Every ingest request must be signed with it ([how to sign](onboarding.md#authentication)). Required with `PG_ENV=production`. |
-| `INGEST_HMAC_SECRETS`<br>Default: none<br>Helm: `ingest.hmacSecrets` | *Secret.* One secret per tenant, `tenant-a:secretA,tenant-b:secretB`; the `X-Tenant` header picks it. Tenant names are normalized to `[a-z0-9_]`, so the engine refuses to start on two names that become one (`acme-corp` and `acme.corp`), here or across `API_TOKENS` and `CONNECTOR_TENANT`. |
+| `INGEST_HMAC_SECRETS`<br>Default: none<br>Helm: `ingest.hmacSecrets` | *Secret.* One secret per tenant, `tenant-a:secretA,tenant-b:secretB`; the `X-Tenant` header picks it, however it spells the tenant. Tenant names are normalized to `[a-z0-9_]`, so the engine refuses to start on two names that become one (`acme-corp` and `acme.corp`), here or across `API_TOKENS` and `CONNECTOR_TENANT`. |
 | `INGEST_HMAC_ACCEPT_V1`<br>Default: `false`<br>Helm: `ingest.hmacAcceptV1` | Whether the older signature over the body alone is accepted. It can be replayed, so it is refused unless set to `true` for a sender that cannot sign v2 yet; `perspectivegraph_ingest_signatures_total{version="v1"}` shows what still sends it. |
 | `INGEST_RATE_RPS`<br>Default: `30`<br>Helm: `auth.ingestRateRps` | Requests per second per client IP on ingestion. `0` disables the limit. |
 | `SCRUB_INGEST`<br>Default: `true`<br>Helm: `scrubIngest` | Redacts credentials that scanner output carries by accident (cloud keys, tokens, private keys) before they reach the graph. |
@@ -148,10 +172,12 @@ mode is `verify-full`, and libpq's own `PGSSLROOTCERT` points the driver at the 
 
 | Setting | What it does |
 |---|---|
-| `STORE_ENCRYPTION_KEY`<br>Default: none<br>Helm: `crypto.storeEncryptionKey` | *Secret.* Encrypts the file-backed stores and the audit log at rest (AES-256-GCM). 64 hex characters are the key itself; anything else is a passphrase, which becomes the key through a single SHA-256, so `PG_ENV=production` refuses one. Generate one with `openssl rand -hex 32`. |
+| `STORE_ENCRYPTION_KEY`<br>Default: none<br>Helm: `crypto.storeEncryptionKey` | *Secret.* Encrypts the file-backed stores and the audit log at rest (AES-256-GCM). 64 hex characters are the key itself; anything else is a passphrase, which becomes the key through a single SHA-256, so `PG_ENV=production` refuses one. Generate one with `openssl rand -hex 32`. With a key, a record it did not seal is refused, and the engine does not start on a store written before the key was set: seal those once with `perspectivegraph seal-stores`, or `STORE_SEAL_EXISTING`. |
+| `STORE_SEAL_EXISTING`<br>Default: `false`<br>Helm: `crypto.sealExisting` | Seals, at startup and before the stores open, what they hold from before `STORE_ENCRYPTION_KEY` was set, and logs it store by store - `perspectivegraph seal-stores` for an engine that is hard to stop and run a command against, a Kubernetes pod. For one start: left on, every start seals whatever plaintext it finds, which is what the refusal exists to stop. |
 | `EXPORT_SIGNING_KEY`<br>Default: none<br>Helm: `crypto.exportSigningKey` | *Secret.* Signs the OSCAL and SIEM exports (Ed25519); the public key is at `GET /export/pubkey`. |
 | `AUDIT_LOG_PATH`<br>Default: none<br>Helm: `persistence.enabled` | The tamper-evident audit log: who changed, viewed or exported which attack paths. Empty: kept in memory only. |
 | `AUDIT_RETENTION`<br>Default: kept forever<br>Helm: `auditRetention` | How long audit records are kept, e.g. `2160h` (90 days). Applies with `GOVERNANCE_BACKEND=postgres`; a file-backed log is rotated instead. |
+| `AUDIT_READS_WINDOW`<br>Default: `1m`<br>Helm: `auditReadsWindow` | Repeated reads. The first read of the attack map, the graph or the API by a principal is recorded at once; the same read made again within the window is counted, and the window ends with one record carrying `repeats`, `first` and `last`. Writes, exports and denials are always one record each. `0` records every read. |
 | `EXFIL_ALERT_THRESHOLD`<br>Default: `0` (off)<br>Helm: `backend.exfilAlertThreshold` | Attack-path views or exports by one user within 5 minutes before an exfiltration alert. |
 
 ## Governance state
@@ -160,7 +186,7 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 
 | Setting | What it does |
 |---|---|
-| `GOVERNANCE_BACKEND`<br>Default: `file`<br>Helm: `governanceBackend` | `postgres` keeps all of them in the database, shared by every replica, and ignores the paths below. `file` keeps each in its path: one writer, one replica. |
+| `GOVERNANCE_BACKEND`<br>Default: `file`<br>Helm: `governanceBackend` | `postgres` keeps all of them in the database, shared by every replica, and ignores the paths below. It keeps the merge gate's [impact ledger](ci-gate.md#the-wedge-attack-paths-in-your-pull-request) there too, which `file` cannot: what each commit found when it arrived. `file` keeps each in its path: one writer, one replica. |
 | `SUPPRESSIONS_PATH`<br>Default: none<br>Helm: `persistence.enabled` | Paths taken off the board, with owner and expiry. |
 | `TICKETS_PATH`<br>Default: none<br>Helm: `persistence.enabled` | Remediation tickets, one open per path. |
 | `VALIDATIONS_PATH`<br>Default: none<br>Helm: `persistence.enabled` | Red-team and BAS verdicts, the evidence behind the precision and recall the dashboard reports. |
@@ -173,14 +199,14 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 |---|---|
 | `ANALYZER_INTERVAL`<br>Default: `30s`<br>Helm: `backend.analyzerInterval` | How often the attack paths are recomputed. |
 | `ANALYZER_MAX_HOPS`<br>Default: `12`<br>Helm: `backend.analyzerMaxHops` | The longest path searched for. |
-| `ANALYZER_WORKERS`<br>Default: `0` (one per CPU)<br>Helm: `backend.analyzerWorkers` | Parallel searches per pass. The result is the same either way; only the time changes. |
+| `ANALYZER_WORKERS`<br>Default: `0` (one per CPU)<br>Helm: `backend.analyzerWorkers` | How many cores a pass spreads over: the path searches and the risk simulation. The result is the same either way; only the time changes. Lower it to leave cores to the API while a pass runs. |
 | `ANALYZER_INCREMENTAL`<br>Default: `false`<br>Helm: `backend.analyzerIncremental` | Keeps the graph in memory and reads only what changed each pass: less database load on a large graph, more memory. |
-| `ANALYZER_DB_PATHS`<br>Default: `false`<br>Helm: `backend.analyzerDbPaths` | Computes paths in the database with Cypher instead of in process. Only for graphs known to be small: it enumerates paths. |
+| `ANALYZER_DB_PATHS`<br>Default: `false`<br>Helm: `backend.analyzerDbPaths` | Computes paths in the database with Cypher instead of in process. Only for graphs known to be small: it enumerates paths. Apache AGE only, and deprecated with it: with the graph in plain tables the backend refuses to start with it set. |
 | `GRAPH_SWEEP`<br>Default: `true`<br>Helm: `graph.sweep` | A source that describes a scope in full retracts what it no longer lists: a fixed CVE or a terminated instance leaves the graph at the next scan. |
 | `GRAPH_TTL`<br>Default: `0` (off)<br>Helm: `graph.ttl` | Removes what no source has reported within this window, e.g. `168h`. Set it to a few scan cycles. |
 | `COVERAGE_STALE_AFTER`<br>Default: `24h`<br>Helm: `backend.coverageStaleAfter` | How long a source may stay silent before the dashboard reports it as stale, so an empty board is not mistaken for a safe one. |
 | `SEED_IAM_USERS`<br>Default: `false`<br>Helm: `backend.seedIamUsers` | Also starts paths from IAM users, as if their keys had leaked, beside the paths from the internet. |
-| `ATTACKER_PROFILE_PRIORS`<br>Default: `0.5` / `0.35` / `0.15`<br>Helm: `backend.attackerProfilePriors` | The weights of the commodity, criminal and APT attacker profiles that each path's score is averaged over ([scoring](scoring.md)). |
+| `ATTACKER_PROFILE_PRIORS`<br>Default: `0.5` / `0.35` / `0.15`<br>Helm: `backend.attackerProfilePriors` | The weights of the commodity, criminal and APT attacker profiles that each path's score is averaged over ([scoring](scoring.md)), as `commodity:0.5,criminal:0.35,apt:0.15`. An entry that cannot be used - an unknown name, a value that is not a finite number of zero or more - is named in a warning at startup and left out. |
 | `EPSS_TRAVERSAL_GAMMA`<br>Default: `1.0`<br>Helm: `backend.epssTraversalGamma` | Maps EPSS to the probability of crossing a hop as EPSS to this power; below 1 raises it. |
 
 ## Connectors: reading your cloud accounts
@@ -195,7 +221,8 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 | `CONNECTOR_TENANT`<br>Default: the default tenant<br>Helm: `connectors.tenant` | The tenant whose graph the connectors feed. |
 | `AWS_CONNECTOR_MODE`<br>Default: `fixtures`<br>Helm: `connectors.aws.mode` | `sdk` reads the live account; `fixtures` reads sample files, with no credentials. |
 | `AWS_REGION`<br>Default: none<br>Helm: `connectors.aws.region` | The region the connector reads. |
-| `AWS_ROLE_ARN`<br>Default: none<br>Helm: `connectors.aws.roleArn` | A read-only role to assume, or several, comma-separated, one per account. Without it, the connector uses the standard AWS credential chain directly. |
+| `AWS_ROLE_ARN`<br>Default: none<br>Helm: `connectors.aws.roleArn` | A read-only role to assume, or several, comma-separated, one per account. Only the accounts of the roles named are read. To read the engine's own account beside them, name a role there that may read it: the engine's own, if it has the read-only policy. With no role named, the connector uses the standard AWS credential chain directly. |
+| `AWS_CONNECTOR_ROLE_ARN`<br>Default: none<br>Helm: `connectors.aws.roleArn` | The same, under a name nothing but the engine reads; it wins over `AWS_ROLE_ARN`. In an EKS pod with IRSA use this one: there EKS sets `AWS_ROLE_ARN` to the pod's own role. |
 | `AWS_FIXTURES_DIR`<br>Default: none<br>Helm: `connectors.aws.fixturesDir` | Where `fixtures` mode reads from. |
 | `AZURE_CONNECTOR_MODE`<br>Default: `fixtures`<br>Helm: `connectors.azure.mode` | Only `fixtures` is built so far. |
 | `AZURE_FIXTURES_DIR`<br>Default: none<br>Helm: `connectors.azure.fixturesDir` | Where `fixtures` mode reads from. |
@@ -212,7 +239,7 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 | `KEV_FEED_URL`<br>Default: the CISA feed<br>Helm: `threatIntel.kevFeedUrl` | A mirror, for an installation without internet access. |
 | `EPSS_API_URL`<br>Default: the FIRST API<br>Helm: `threatIntel.epssApiUrl` | Likewise. |
 | `KEV_HOLDOUT`<br>Default: off<br>Helm: `kevHoldout.enabled` | Needs `THREATINTEL`. Records a forecast for each CVE not yet exploited and grades it a window later against KEV: a calibration measure the engine cannot mark itself on. |
-| `KEV_HOLDOUT_PATH`<br>Default: none<br>Helm: `kevHoldout.path` | Where forecasts wait to be graded. Without it they live in memory, and a restart before the window ends loses them. |
+| `KEV_HOLDOUT_PATH`<br>Default: none<br>Helm: `kevHoldout.path` | Where forecasts wait to be graded, on the file backend: under `GOVERNANCE_BACKEND=postgres` they wait in the database. With neither they live in memory, and a restart before the window ends loses them. |
 | `KEV_HOLDOUT_WINDOW`<br>Default: `720h`<br>Helm: `kevHoldout.window` | How long after a forecast it is graded: 30 days by default, the horizon EPSS itself forecasts over. |
 
 ## GitHub and GitLab
@@ -222,7 +249,7 @@ Suppressions, tickets, red-team verdicts and posture history. Each lives in memo
 | `GITHUB_TOKEN`<br>Default: none<br>Helm: `github.token` | *Secret.* Pull request comments, the merge-gate commit status and fix pull requests. Empty: logged, not posted. |
 | `GITHUB_API_URL`<br>Default: `https://api.github.com`<br>Helm: `github.apiUrl` | For GitHub Enterprise Server. |
 | `GITHUB_DRY_RUN`<br>Default: `false`<br>Helm: `github.dryRun` | Logs instead of posting, even with a token. |
-| `DASHBOARD_URL`<br>Default: none<br>Helm: `github.dashboardUrl` | Links the commit status back to the dashboard. |
+| `DASHBOARD_URL`<br>Default: none<br>Helm: `github.dashboardUrl` | The dashboard's address. A commit status's Details link opens that commit's page there (`#verdict/<owner>/<repo>/<sha>`): its verdict, and the routes it opened or made likelier. |
 | `GITLAB_TOKEN`<br>Default: none<br>Helm: `gitlab.token` | *Secret.* Merge request comments. Empty: logged, not posted. |
 | `GITLAB_API_URL`<br>Default: `https://gitlab.com/api/v4`<br>Helm: `gitlab.apiUrl` | For a self-managed GitLab. |
 | `GITLAB_DRY_RUN`<br>Default: `false`<br>Helm: `gitlab.dryRun` | Logs instead of posting, even with a token. |

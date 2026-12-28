@@ -23,7 +23,7 @@ export SLUG=acme/payments-api               # forge "owner/repo" (for PR comment
 
 - The stack is up. Quickest path: **`make up-full`** runs everything in
   containers (infra + backend + dashboard on `:3000`). For the host dev loop use
-  `make up` (just **Postgres+AGE** + **NATS**) then `make run-backend`. OpenSearch
+  `make up` (just **Postgres+AGE**) then `make run-backend`. OpenSearch
   and `THREATINTEL=on` are optional. With `make up-full`, `INGEST_URL` is
   `http://localhost:8081` and `API_URL` is `http://localhost:8080`.
 - Network: the tester's CI/cron can reach `INGEST_URL`. ⚠️ **`make up-full` and `make demo`
@@ -93,7 +93,8 @@ request must be signed/authorized - otherwise you get `401`.
 - **API** (`API_TOKENS` set): send `Authorization: Bearer <viewer-token>` on
   every GraphQL request. The in-browser playground is disabled when auth is on.
   `GET /auth/me` with the same header shows what the token resolved to - the quickest way
-  to tell a wrong token (401) from a role that is too low (`"canWrite": false`).
+  to tell a wrong token (401, `invalid_credential`) from one that expired (401,
+  `expired_credential`) and from a role that is too low (`"canWrite": false`).
 
 - **Multi-tenant** (`INGEST_HMAC_SECRETS` / token `:tenant` suffix): add
   `-H "X-Tenant: <your-tenant>"` to ingest requests and sign with *that tenant's*
@@ -363,10 +364,12 @@ backend pulls everything below on its own schedule - no dump to post
 ([the Kubernetes connector](integrations.md#kubernetes-the-cluster-the-engine-runs-in)). A
 dump is for a cluster the engine does not run in.
 
-Post a raw cluster dump and PerspectiveGraph discovers the exposure topology -
-`Ingress ──ROUTES_TO──▶ Service ──EXPOSES──▶ Pod ──ASSUMES──▶ ServiceAccount
-──ASSUMES──▶ Role` - with no hand-stitched ids. Pods carry their image ref, so
-they stitch to the scanned image automatically.
+Post a raw cluster dump and PerspectiveGraph discovers the exposure topology, with no
+hand-stitched ids:
+
+![A route read from a cluster dump. An Ingress is exposed to the internet, and so is a Service of type LoadBalancer or NodePort: an attack path starts there. The Ingress ROUTES_TO the Service its rule names; the Service EXPOSES the Pods its selector matches; the Pod ASSUMES the ServiceAccount its spec names, and HOSTS its image, where a scan adds its CVEs; the ServiceAccount ASSUMES the Role or ClusterRole a binding grants it.](../diagrams/kubernetes-route.svg)
+
+Of a pod with several containers, only the first one's image is read.
 
 ```bash
 kubectl get ingress,service,pod,serviceaccount,role,clusterrole,rolebinding,clusterrolebinding \
@@ -432,29 +435,35 @@ public address to arrive at, a route to an internet gateway for their family and
 that lets them through, first match by rule number - so an open SG on a private-subnet
 instance, on one with no public IP, or behind an ACL that allows only 443 is no longer a
 false positive, and ICMP alone is never an entry point. Omit them and the SG alone
-decides (backward-compatible). The verdict is re-evaluated on every ingest: close a
+decides (backward-compatible). Each of an instance's `NetworkInterfaces` listed with its
+`Groups`, as `describe-instances` returns them, is reached on its own, through its `SubnetId`
+and its groups, on its own addresses (`Association.PublicIp`, `Ipv6Addresses`); listed
+without, its addresses are the instance's. The verdict is re-evaluated on every ingest: close a
 security group and the next ingest retracts the exposure.
 
-**ECS services** (awsvpc mode) are workloads too: add them as `ecs_services`, one per
-service with its `serviceArn`, `taskRoleArn`, `assignPublicIp` and the `securityGroups` and
-`subnets` of its network configuration (flattened from `describe-services` and
-`describe-task-definition`; the AWS connector does this). A service is exposed by the same
-rules as an instance - a public address only when it assigns one - takes part in SG-to-SG
-reachability, and assumes its task role, which any of its containers can fetch. Add the
-`targetGroups` it registers in (`loadBalancers[].targetGroupArn` in `describe-services`), and a
-load balancer reaches it.
+**ECS services** are workloads too: add them as `ecs_services`, one per service with its
+`serviceArn`, `taskRoleArn`, `assignPublicIp` and the `securityGroups` and `subnets` of its
+network configuration (flattened from `describe-services` and `describe-task-definition`; the
+AWS connector does this). A service is exposed by the same rules as an instance - a public
+address only when it assigns one - takes part in SG-to-SG reachability, and assumes its task
+role, which any of its containers can fetch. Add the `targetGroups` it registers in
+(`loadBalancers[].targetGroupArn` in `describe-services`), and a load balancer reaches it. One
+in bridge or host mode has no network configuration: it is reached through its target groups,
+or through the Cloud Map service it registers in.
 
 **Load balancers** go under `load_balancers`, one per `describe-load-balancers` entry
 (`LoadBalancerArn`, `LoadBalancerName`, `Type`, `Scheme`, `IpAddressType`, `SecurityGroups`,
 `AvailabilityZones[].SubnetId`) with its `Listeners` (`Protocol`, `Port`) and `TargetGroups`
 (`TargetGroupArn`, `TargetType`, `Protocol`, `Port`, and `Targets` from
-`describe-target-health`: `Id`, `Port`) folded in; the AWS connector assembles this. An
-internet-facing one is an entry point on the ports its listeners serve that its groups admit,
-from subnets routed to an internet gateway; an internal one is not. It `ROUTES_TO` its
-targets - an instance, an ECS service, a Lambda function, another load balancer - so the
-instance in a private subnet behind a public load balancer, which the rules above rightly call
-unexposed, is reached through it. The node is keyed as Cloud Custodian's `aws.app-elb` report of the same
-load balancer, so the two meet.
+`describe-target-health`: `Id`, `Port`) folded in; the AWS connector assembles this. Where two
+VPCs use the same addresses, the `VpcId` of each target group, instance and subnet, with the
+subnet's `CidrBlock`, says which instance an address is of. An internet-facing one is an entry
+point on the ports its listeners serve that its groups admit, from subnets routed to an
+internet gateway; an internal one is not. It `ROUTES_TO` its targets - an instance, an ECS
+service, a Lambda function, another load balancer - so the instance in a private subnet behind
+a public load balancer, which the rules above rightly call unexposed, is reached through it.
+The node is keyed as Cloud Custodian's `aws.app-elb` report of the same load balancer, so the
+two meet.
 
 ```bash
 # Assemble a bundle from: aws ec2 describe-security-groups / describe-instances /
@@ -562,10 +571,13 @@ and WebSocket API as an `API` node, and it is an entry point when all of these h
 
 Only the open routes lead anywhere: the API `ROUTES_TO` the Lambda function each one
 integrates with, keyed by the function's plain ARN as the lambda collector keys it, or to the
-load balancer behind a private (VPC link) integration. A route behind an authorizer draws no
-edge, since an attacker has no token for it. The node lists the open routes (`open_routes`)
-and says why it is or is not a way in (`exposure`). The verdict is written either way, so an
-API whose last open route gains an authorizer is retracted on the next pull.
+load balancer or, for an HTTP API, the ECS services registered with the Cloud Map service,
+behind a private (VPC link) integration. A function named through a stage variable takes the API's
+`stageVariables`, by stage, and a Cloud Map service the bundle's `registered`: the ARNs of the
+ECS services in each. A route behind an authorizer draws no edge, since an attacker has no
+token for it. The node lists the open routes (`open_routes`) and says why it is or is not a
+way in (`exposure`). The verdict is written either way, so an API whose last open route gains
+an authorizer is retracted on the next pull.
 
 ```bash
 # Per API, what get-rest-apis, get-resources --embed methods and get-stages return, or
@@ -701,10 +713,11 @@ curl -sS -X POST "$INGEST_URL/ingest/events" -H 'Content-Type: application/json'
 ```
 
 Edge types: `EXPOSES`, `ROUTES_TO`, `HOSTS`, `CONNECTS_TO`, `ASSUMES`,
-`HAS_PERMISSION`, `BUILT_FROM`, `DEPENDS_ON`, `AFFECTS`. Labels: `LoadBalancer`,
-`VirtualMachine`, `Container`, `VPC`, `Database`, `Bucket`, `Repository`,
-`Image`, `Library`, `User`, `IAM_Role`, `ServiceAccount`, `CVE`, `Weakness`,
-`Misconfiguration`, `Secret`.
+`HAS_PERMISSION`, `CAN_ESCALATE_TO`, `AUTHENTICATES`, `ESCAPES_TO`, `BUILT_FROM`,
+`COMPILED_INTO`, `DEPENDS_ON`, `AFFECTS`, `EXPLOITS`, `MITIGATES`. Labels: `LoadBalancer`,
+`VirtualMachine`, `Container`, `Function`, `API`, `VPC`, `Database`, `Bucket`, `Repository`,
+`Image`, `Package`, `Library`, `User`, `IAM_Role`, `ServiceAccount`, `IdentityProvider`, `CVE`,
+`Weakness`, `Misconfiguration`, `Secret`.
 
 **The vocabulary is closed, and the endpoint enforces it**: a label or edge type outside
 these lists is rejected with `400`, naming the offending value. It has to be closed,
@@ -850,6 +863,11 @@ edit. Set `SUPPRESSIONS_PATH` so decisions survive a restart (otherwise they are
 in-memory only). In the dashboard, use **⊘ suppress / triage** on any path and
 the **Show suppressed** toggle on the list.
 
+From the keyboard, on the attack paths list: `j` and `k` move down and up the routes,
+Enter opens one, and `t` and `a` open the selected route's Triage and Assign. Those
+still take a second step: the key shows the options, and nothing is saved until you
+choose one. `?` lists every key, anywhere in the dashboard.
+
 > Tip: when a kill chain shows a **"⚠ heuristic join · N%"** badge, the link was
 > *inferred* (e.g. container→image by tag/name, not digest) - verify it before
 > acting, or mark the path **false-positive** if the correlation is wrong.
@@ -900,12 +918,14 @@ store - confirm a path end-to-end, *then* widen the scanners' scope.
 **Deploying it on Kubernetes.** The Helm chart in `deploy/helm/perspectivegraph`
 brings up backend + dashboard + Postgres+AGE + NATS in one command (or point it at an
 external Postgres/NATS with `postgres.enabled=false`/`nats.enabled=false` - see
-[the database matrix](../OPERATIONS.md#3-the-database-postgresql--apache-age) for which
-services can host AGE at all). The
-default install is *unauthenticated with in-memory governance* - fine for a demo
-inside a trusted cluster, but for anything reachable beyond it, turn the controls
-on: `--set auth.apiTokens="$(openssl rand -hex 16):admin"` (bearer auth),
-`--set ingest.hmacSecret=…` (signed ingestion), and `--set persistence.enabled=true`
+[the database matrix](../OPERATIONS.md#3-the-database-postgresql--apache-age): any
+PostgreSQL holds the graph in plain tables). The
+default install is *authenticated, with in-memory governance*: the chart won't render
+until the credentials have a source - `--set secrets.generate=true` generates them, or
+`--set auth.apiTokens="$(openssl rand -hex 16):admin"` (bearer auth) with
+`--set ingest.hmacSecret=…` (signed ingestion) sets them - and `backend.env=demo` is the
+unauthenticated trial, for a cluster you trust. For anything reachable beyond one, add
+`--set persistence.enabled=true`
 so suppressions, tickets, validations, MTTR history and the **audit log** persist
 across restarts. All of those except the audit log can live in Postgres instead
 (`GOVERNANCE_BACKEND=postgres`, shared by every replica); the audit log is a
@@ -925,7 +945,7 @@ comfortably longer than your slowest feed's interval, so one briefly-missed scan
 doesn't evict a still-present asset. Watch it via `status { prunedNodes
 prunedEdges lastPrunedAt }`, the dashboard footer (*“pruned N stale”*), or
 `perspectivegraph_graph_pruned_{nodes,edges}_total`. The graph is **derived**
-state - rebuildable by re-ingesting the feeds - so a lost AGE database is a
+state - rebuildable by re-ingesting the feeds - so a lost graph database is a
 re-seed, not data loss; back Postgres up (`pg_dump`) for history.
 
 ### Manage on trends, not snapshots

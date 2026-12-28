@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := help
-.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down logs run-backend build-backend test bench bench-cloudgoat mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile docs-site seed seed-discovery seed-load clean
+.PHONY: help chart-install up up-full up-demo up-aws prod-init prod-restore prod-smoke demo demo-needs demo-build demo-run up-search down logs run-backend build-backend test test-race bench bench-age bench-storage bench-cloudgoat kubehound-lab mcp reachability-lab-aws redteam-aws boundary-lab-aws entrypoints-lab-aws public-access-lab-aws terraform-lab-aws tidy run-frontend install-frontend lockfile sync-pins docs-site seed seed-discovery seed-load clean
 
 # CGO is disabled so the Go binaries link statically (Go's pure-Go DNS resolver
 # instead of the system one). This also sidesteps a macOS system-linker bug on
@@ -10,9 +10,9 @@ GO := CGO_ENABLED=0 go
 help:
 	@grep -E '^## ' $(MAKEFILE_LIST) | sed 's/## //' | awk -F': ' '{printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
 
-## up: start infra (Postgres+AGE, NATS) via docker compose
+## up: start infra (Postgres+AGE) via docker compose - the event bus runs inside the backend
 up:
-	docker compose up -d postgres nats
+	docker compose up -d postgres
 
 ## up-full: BUILD + run the whole stack in containers (infra + backend + dashboard on :3000)
 up-full:
@@ -74,7 +74,7 @@ demo-run:
 up-aws:
 	@bash scripts/up-aws.sh
 
-## prod-init: production on ONE machine - secrets, .env, Caddy TLS, NATS auth, daily backups, started (DOMAIN=<name>)
+## prod-init: production on ONE machine - secrets, .env, Caddy TLS, daily backups, started (DOMAIN=<name>)
 prod-init:
 	@bash scripts/prod-init.sh $(DOMAIN)
 
@@ -90,9 +90,9 @@ prod-smoke:
 up-search:
 	docker compose --profile search up -d
 
-## down: stop and remove the WHOLE stack (infra + app + optional search/sso profiles)
+## down: stop and remove the WHOLE stack (infra + app + optional search/sso profiles, and the NATS container an older checkout ran)
 down:
-	docker compose --profile app --profile search --profile sso down
+	docker compose --profile app --profile search --profile sso down --remove-orphans
 
 ## logs: tail infra logs
 logs:
@@ -106,17 +106,29 @@ tidy:
 build-backend:
 	cd backend && $(GO) build -o bin/perspectivegraph ./cmd/perspectivegraph
 
-## run-backend: run the backend (all layers) locally
+## run-backend: run the backend (all layers) locally, the event bus inside it with its stream in .data/nats (for a NATS of your own: NATS_URL=<url> NATS_EMBEDDED_DIR= make run-backend)
 run-backend:
-	cd backend && $(GO) run ./cmd/perspectivegraph
+	cd backend && NATS_EMBEDDED_DIR="$${NATS_EMBEDDED_DIR-$(CURDIR)/.data/nats}" $(GO) run ./cmd/perspectivegraph
 
 ## test: run Go tests
 test:
 	cd backend && $(GO) test ./...
 
-## bench: run the analyzer scaling benchmarks (pathfinding cost + parallel speedup)
+## test-race: run Go tests under the race detector, as CI does - slower, and it needs a C compiler (the detector is cgo; nothing it builds ships)
+test-race:
+	cd backend && CGO_ENABLED=1 go test -race ./...
+
+## bench: run the analyzer scaling benchmarks - pathfinding and the risk simulation, their cost as the graph grows from 10k to 100k nodes and their parallel speedup (about a minute and a half; docs/SCALE.md)
 bench:
-	cd backend && $(GO) test ./internal/analyzer -run '^$$' -bench 'BenchmarkFindCriticalPaths|BenchmarkPathfindWorkers' -benchmem
+	cd backend && $(GO) test ./internal/analyzer -run '^$$' -bench 'BenchmarkFindCriticalPaths|BenchmarkPathfindWorkers|BenchmarkRiskSimulation|BenchmarkPassGrowth' -benchmem -timeout 30m
+
+## bench-age: measure Apache AGE as the graph grows - an event's writes, whose cost per edge must stay level as edges accumulate, an unchanged resync, and the analyzer's reads. Writes graphs of its own and drops them; about a minute. Needs Postgres+AGE (`make up`, or PERSPECTIVE_TEST_POSTGRES_DSN)
+bench-age:
+	cd backend && $(GO) test ./internal/graph/age -run '^$$' -bench BenchmarkAGEWrite -benchtime 1x -timeout 60m
+
+## bench-storage: the graph-storage decision's benchmark (docs/adr/0001-graph-storage.md) - the same writes and reads against Apache AGE and against plain PostgreSQL tables, one store after the other (-p 1: side by side they would share the database). Writes graphs of its own and drops them; about two minutes. Needs Postgres+AGE (`make up`, or PERSPECTIVE_TEST_POSTGRES_DSN)
+bench-storage:
+	cd backend && $(GO) test -p 1 ./internal/graph/age ./internal/graph/relational -run '^$$' -bench 'Benchmark(AGE|Relational)Write' -benchtime 1x -timeout 60m
 
 ## mcp: serve the engine as MCP tools on stdio, so an AI agent can query it (point an MCP client at this command). Needs the stack up.
 mcp:
@@ -149,6 +161,10 @@ terraform-lab-aws:
 bench-cloudgoat:
 	cd backend && $(GO) test ./internal/benchmark -run TestCloudGoatBenchmark -v
 
+## kubehound-lab: put the Kubernetes collector to KubeHound's test cluster, with KubeHound's own expectations as the referee - its 24 attack manifests (container escapes, host mounts, RBAC escalation, role binding with the cases built to fail) on a kind cluster whose node is cordoned first, so no attack pod ever runs. Refreshes backend/testdata/kubehound/cluster.json, which `make test` grades in CI, and writes the record the dashboard's Accuracy page shows. Free and local, about two minutes. KEEP=1 leaves the cluster up. Needs docker, kind and kubectl.
+kubehound-lab:
+	@bash scripts/kubehound-lab.sh
+
 ## fuzz: fuzz the collector parse boundary (attacker-influenceable input) for panics/OOM. Runs every FuzzXxx briefly (FUZZTIME per target, default 20s). Deep run: cd backend && go test ./internal/ingestion/fuzz -run x -fuzz FuzzCloudnet -fuzztime 5m
 fuzz:
 	@cd backend && for t in FuzzCloudnet FuzzIAM FuzzK8s FuzzTrivy FuzzSemgrep FuzzFalco FuzzCustodian FuzzSupplychain FuzzSSO FuzzDataclass FuzzBuild FuzzEKS FuzzLambda FuzzAPIGateway FuzzTerraform FuzzTerraformEdge; do \
@@ -168,6 +184,10 @@ lockfile:
 	@echo ""
 	@echo "→ regenerated frontend/ and site/ package-lock.json on linux. Verify before committing:"
 	@echo "    git diff --stat frontend/package-lock.json site/package-lock.json"
+
+## sync-pins: carry the NATS pin from the chart's values.yaml, and the Keycloak pin from docker-compose.yml, to the files that pin the same image and Dependabot does not read. A Dependabot pull request for either fails CI until they match: run this on its branch.
+sync-pins:
+	python3 scripts/sync-pins.py
 
 ## docs-site: build the documentation site (docs.a3thinker.it) from docs/ - fails on any broken link or anchor
 docs-site:
@@ -293,7 +313,7 @@ import-verdicts:
 validate-harness:
 	@bash scripts/validate-harness.sh
 
-## chart-install: install the Helm chart on a throwaway kind cluster with the DEFAULT values and wait for every pod to be Ready, then check that Apache AGE is loadable inside it. `helm lint` and `helm template` cannot catch an image whose USER is root under runAsNonRoot - that combination made `helm install` impossible while CI stayed green. NODE_IMAGE=<kindest/node:vX> tests another Kubernetes version; DATABASE=cloudnativepg installs the CloudNativePG operator, runs the database under it and fails over the primary to check a write still lands; KEEP=1 leaves the cluster up. Needs kind + kubectl + helm.
+## chart-install: install the Helm chart on a throwaway kind cluster with the DEFAULT values - the production profile and its NetworkPolicies, with the credentials the chart generates - and wait for every pod to be Ready, then check that Apache AGE is loadable inside it, that the API and ingest refuse a caller without credentials and accept the generated ones, and that only the backend reaches NATS, and only with its password. `helm lint` and `helm template` cannot catch an image whose USER is root under runAsNonRoot - that combination made `helm install` impossible while CI stayed green. NODE_IMAGE=<kindest/node:vX> tests another Kubernetes version; DATABASE=cloudnativepg installs the CloudNativePG operator, runs the database under it and fails over the primary to check a write still lands; KEEP=1 leaves the cluster up. Needs kind + kubectl + helm + docker + curl + openssl.
 chart-install:
 	@bash scripts/chart-install.sh
 

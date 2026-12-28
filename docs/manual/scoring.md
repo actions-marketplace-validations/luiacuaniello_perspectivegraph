@@ -60,12 +60,14 @@ every figure below its inputs - one hop at 0.9 read 0.78.) The per-profile break
 commodity"* read a SOC triages on. Priors are operator-tunable via `ATTACKER_PROFILE_PRIORS`; the
 naive `Score` stays as the independent baseline.
 
-**Where the traversal runs.** Node *and edge* properties are stored as **native
-agtype** in Apache AGE, so the graph is genuinely queryable. The per-pass
-critical-path search uses the **in-process Dijkstra by default** - a polynomial,
-bounded algorithm that is the right engine for "all best paths every pass".
+**Where the traversal runs.** Node *and edge* properties are stored typed - `jsonb`
+in plain tables, **native agtype** in Apache AGE - so the graph is genuinely
+queryable. The per-pass critical-path search uses the **in-process Dijkstra by
+default** - a polynomial, bounded algorithm that is the right engine for "all best
+paths every pass".
 
-A DB-side finder is available as an **opt-in** (`ANALYZER_DB_PATHS=true`): a Cypher
+A DB-side finder is available as an **opt-in** (`ANALYZER_DB_PATHS=true`), on Apache
+AGE only and deprecated with it: a Cypher
 variable-length match (`MATCH p=(a)-[*1..N]->(b) WHERE a.internet_exposed AND
 b.crown_jewel`, bounded by `ANALYZER_MAX_HOPS`). It is honestly *not* a perf win
 for the batch - AGE has no weighted shortest-path, so this **enumerates** paths,
@@ -128,7 +130,10 @@ The per-path product answers "how exploitable is *this* route". Three analyses g
   marginalized over the attacker-profile mixture (`mixtureCompromiseProbability = Σ_c P(c)·R_c`, with
   `R_c` conditioning every edge on `p(e|c)`), so the headline shares the per-path score's correlation
   model rather than assuming independent edges - the independent number stays as the baseline, plus a
-  per-profile `profileCompromise` breakdown.
+  per-profile `profileCompromise` breakdown. An analyzer pass spreads the trials over its
+  `ANALYZER_WORKERS`: each worker counts a contiguous run of trial indices and the counts are added
+  in order, so the figures are the same for any number of workers
+  (`TestRiskSimulationSameForAnyWorkerCount`).
 - **What-if simulation.** Remove a set of edges (a proposed remediation) and recompute paths +
   risk on the *same trials* (common random numbers), so the before/after delta is the cut's own
   effect: never negative, and exactly 0 for a cut no route crosses. `riskReduction` is the drop in
@@ -167,7 +172,10 @@ technique is read in the route's context: initial access is credited to the hop 
 access is gained (the exploit when the route has one, the exposure otherwise), and an
 exploit after the attacker is already inside is lateral movement (T1210). Facts about
 software - an image that ships a library, a library that has a CVE - carry none, and IAM
-privilege escalation is T1098.003 (additional cloud roles). The path also carries
+privilege escalation is T1098.003 (additional cloud roles). Today turns the mapping
+around: its **ATT&CK techniques on these routes** card lists the techniques the open
+routes use and how many routes use each, so a detection written for the one at the top
+watches the most routes. The path also carries
 `confidence` + a `confidenceLabel` (**high / medium / low**) - the mean trustworthiness
 of its hops. So *"58%, **low confidence** - rests
 mostly on severity heuristics, here are the assumed hops to validate"* replaces a
@@ -275,7 +283,9 @@ harder questions, and PerspectiveGraph answers them:
   qualitatively.
 - **K-shortest paths** (`kShortestPaths`) - Yen's algorithm lists the top-K routes
   to a sensitive asset, so you see the near-best alternates a single edge-cut would
-  leave standing.
+  leave standing. In the dashboard, **Look for other routes** at the foot of a route's
+  detail asks for them: most probable first (not by priority), with the ones taken off
+  the board marked, and the ones on the list a click away.
 - **What-if simulation** (`whatIf`) - propose a set of edges to cut and get the
   surviving paths and the **residual risk** (before → after, with enough trials
   to make the delta meaningful): *"cut this edge → account compromise 100% →

@@ -101,27 +101,39 @@ func (a *API) handleGateImpact(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "slug and sha are required: they identify the change the report belongs to")
 		return
 	}
-	opts := ingestion.Options{Repository: q.Get("repo"), RepoSlug: slug, CommitSHA: sha, Account: q.Get("account"), Cluster: q.Get("cluster"),
-		EstateKnown: true}
+	opts := ingestion.Options{Repository: q.Get("repo"), RepoSlug: slug, CommitSHA: sha, Account: q.Get("account"), Cluster: q.Get("cluster")}
 	if n, err := strconv.Atoi(q.Get("pr")); err == nil {
 		opts.PRNumber = n
 	}
 	defer r.Body.Close()
 	// A change report - a Terraform plan - also says what state it starts from and what
 	// it leaves unknown; a scanner report is only the state it describes.
-	var ch ingestion.Change
+	//
+	// Reading a report is heavy work, as comparing is: following a plan's references can
+	// take seconds and hundreds of megabytes, as many as the plan's size allows, and so
+	// can each of the plans posted at the same time. So the report is read, body and all,
+	// in a slot of the compute pool too, and a plan's reading stops when the request's
+	// time is up or its caller has gone: a report read in part is never compared.
 	body := http.MaxBytesReader(w, r.Body, gateMaxBody)
-	var err error
-	if cp, ok := c.(ingestion.ChangeParser); ok {
-		ch, err = cp.ParseChange(body, opts)
-	} else {
-		ch.After, err = c.Parse(body, opts)
-	}
+	v, err := a.heavy(r.Context(), "gate.read|"+source+"|"+slug+"|"+sha, func(ctx context.Context) (any, error) {
+		if cp, ok := c.(ingestion.ChangeParser); ok {
+			return cp.ParseChangeContext(ctx, body, opts)
+		}
+		after, err := c.Parse(body, opts)
+		return ingestion.Change{After: after}, err
+	})
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		if !gateHeavyFailed(w, "the report could not be read", err) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		}
 		return
 	}
-	for _, ev := range append(append([]ontology.Event(nil), ch.Before...), ch.After...) {
+	ch := v.(ingestion.Change)
+	events := append(append([]ontology.Event(nil), ch.Before...), ch.After...)
+	for _, s := range ch.Supposed {
+		events = append(events, ontology.Event{Nodes: s.Before.Nodes, Edges: s.Before.Edges}, ontology.Event{Nodes: s.After.Nodes, Edges: s.After.Edges})
+	}
+	for _, ev := range events {
 		if err := ontology.ValidateVocabulary(ev); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "outside the ontology: "+err.Error())
 			return
@@ -131,24 +143,26 @@ func (a *API) handleGateImpact(w http.ResponseWriter, r *http.Request) {
 	// The whole tenant graph, not the caller's applications: a route from an asset the
 	// caller may not see to one it may is still a route the change opens, and leaving it
 	// out would answer clean. The routes it may not see are counted and not named.
+	// The edges first: one that lands between the two reads is then in both, not in neither.
+	pending, err := a.pendingEdges(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "could not read the graph")
+		return
+	}
 	snap, err := a.rawSnapshot(r.Context())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "could not read the graph")
 		return
 	}
-	v, err := a.heavy(r.Context(), "gate|"+source+"|"+slug+"|"+sha, func(ctx context.Context) (any, error) {
-		return impact.Evaluate(ctx, impact.Input{Base: snap, Change: ch.After, BaseChange: ch.Before, Unknown: ch.Unknown,
-			Outside: ch.Outside, Slug: slug, SHA: sha, Normalizer: a.gateNormalizer})
+	v, err = a.heavy(r.Context(), "gate|"+source+"|"+slug+"|"+sha, func(ctx context.Context) (any, error) {
+		in := impact.Input{Base: snap, BasePending: pending, Slug: slug, SHA: sha, Normalizer: a.gateNormalizer}
+		in.Take(ch)
+		return impact.Evaluate(ctx, in)
 	})
 	if err != nil {
-		status := http.StatusInternalServerError
-		switch {
-		case errors.Is(err, errComputeBudget), errors.Is(err, context.DeadlineExceeded):
-			status = http.StatusServiceUnavailable
-		case errors.Is(err, context.Canceled):
-			return
+		if !gateHeavyFailed(w, "the change could not be evaluated", err) {
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("the change could not be evaluated: %v", err))
 		}
-		writeJSONError(w, status, fmt.Sprintf("the change could not be evaluated: %v", err))
 		return
 	}
 	res := v.(impact.Result)
@@ -178,4 +192,38 @@ func (a *API) handleGateImpact(w http.ResponseWriter, r *http.Request) {
 	out.CriticalPaths = len(out.Paths)
 	a.auditView(r.Context(), "gate.impact", map[string]any{"slug": slug, "sha": sha, "paths": out.CriticalPaths})
 	writeJSON(w, http.StatusOK, out)
+}
+
+// pendingEdges are the edges of the tenant's graph that wait for an asset no feed has
+// described yet: the change may bring it, and complete a route.
+func (a *API) pendingEdges(ctx context.Context) ([]ontology.Edge, error) {
+	store, ok := a.manager.Lookup(tenantOf(ctx))
+	if !ok {
+		return nil, nil // never written
+	}
+	parker, ok := graph.As[graph.EdgeParker](store)
+	if !ok {
+		return nil, nil
+	}
+	edges, _, err := parker.PendingEdges(ctx, -1)
+	return edges, err
+}
+
+// gateHeavyFailed answers a step of the gate - reading the report, comparing - that the
+// compute pool did not let finish, and reports whether err was one: no slot came free in
+// time, or the request's time ran out (503: the gate reports an error, which fails the
+// build, never a verdict from work left half done), or the caller went away (nothing to
+// answer). Both steps answer these the same way.
+func gateHeavyFailed(w http.ResponseWriter, step string, err error) bool {
+	switch {
+	case errors.Is(err, errComputeBudget):
+		// The gate runs two analyses a request, so it is never the count: the time ran out.
+		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("%s in the %s a request's analyses may take", step, requestComputeTime))
+	case errors.Is(err, errServerBusy), errors.Is(err, context.DeadlineExceeded):
+		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("%s: %v", step, err))
+	case errors.Is(err, context.Canceled):
+	default:
+		return false
+	}
+	return true
 }

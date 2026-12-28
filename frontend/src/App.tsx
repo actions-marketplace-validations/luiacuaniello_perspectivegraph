@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { fetchDashboard, fetchGraph, fetchHistory, fetchStatus, type Dashboard, type GraphData, type History } from "./api/client";
+import { fetchDashboard, fetchGraph, fetchHistory, fetchStatus, statusFingerprint, type Dashboard, type GraphData, type History } from "./api/client";
 import { BottomBar, TopBar, type View } from "./components/Navigation";
 import ExportMenu from "./components/ExportMenu";
 import AttackPathList from "./components/AttackPathList";
@@ -17,10 +17,14 @@ import { useIntroDismissed } from "./components/useIntroDismissed";
 import EmptyState from "./components/EmptyState";
 import Button from "./components/ui/Button";
 import DashboardSkeleton from "./components/DashboardSkeleton";
+import EngineVersion from "./components/EngineVersion";
+import CommitVerdictView from "./components/CommitVerdictView";
+import ShortcutsDialog from "./components/ShortcutsDialog";
 import ThemeToggle from "./components/ThemeToggle";
 import { InfoIcon } from "./components/icons";
-import { hasRuntimeToken, signOut } from "./api/client";
-import { hashFor, parseHash } from "./routeHash";
+import { hasRuntimeToken, signOut, trouble } from "./api/client";
+import { hashFor, parseHash, type CommitRef } from "./routeHash";
+import { plainKey } from "./keyboard";
 
 const POLL_MS = 5000;
 
@@ -41,6 +45,10 @@ const VIEW_META: Record<View, { title: string; subtitle: string }> = {
     title: "AI assistant",
     subtitle: "Ask about your attack surface and brief the board - grounded in the live graph (Claude).",
   },
+  verdict: {
+    title: "Commit verdict",
+    subtitle: "What the merge gate says about one commit, and the routes it is answerable for.",
+  },
 };
 
 export default function App() {
@@ -52,6 +60,10 @@ export default function App() {
   const [selectedPathId, setSelectedPathId] = useState<string | null>(() => parseHash(window.location.hash).pathId);
   // The route a cold-loaded link named, until the first data arrives - see revealDetail.
   const linkedOnLoad = useRef(parseHash(window.location.hash).pathId);
+  // The commit the verdict page shows: #verdict/<owner>/<repo>/<sha>, a pull request
+  // check's link. null on that page is the form for asking about one by hand.
+  const [commit, setCommit] = useState<CommitRef | null>(() => parseHash(window.location.hash).commit ?? null);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   // "" = whole environment; otherwise scope paths + graph to one application.
   const [app, setApp] = useState<string>("");
   const [analyzedAt, setAnalyzedAt] = useState<string | null>(null);
@@ -61,20 +73,16 @@ export default function App() {
   // not a destination you navigate away to.
   const [searchOpen, setSearchOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
-  // The fetched graph is stored WITH the scope it was fetched for, and the scope is
-  // checked on read. Keeping them apart and clearing the data from an effect on `app`
-  // left a window - one render between the scope changing and the effect running - in
-  // which the canvas drew the previous application's graph under the new application's
-  // label. Deriving closes that window by construction: data for another scope simply
-  // is not this scope's data.
-  const [graphFetch, setGraphFetch] = useState<{ app: string; data: GraphData } | null>(null);
-  const graphData = graphFetch && graphFetch.app === app ? graphFetch.data : null;
-  const [graphLoading, setGraphLoading] = useState(false);
-  // The in-flight guard is a ref, not state. As state it had to be in the effect's own
-  // dependencies while also being set inside it, so every fetch spent a render entering
-  // the effect only to fall out of the guard. `graphLoading` stays as state because the
-  // UI renders it; the ref is what decides whether to start another request.
-  const graphInFlight = useRef(false);
+  // The fetched graph is stored WITH the scope and the route it was fetched for, and both
+  // are checked on read (graphKey, below). Keeping them apart and clearing the data from an
+  // effect on `app` left a window - one render between the scope changing and the effect
+  // running - in which the canvas drew the previous application's graph under the new
+  // application's label. Deriving closes that window by construction: data for another
+  // scope or route simply is not this one's data.
+  const [graphFetch, setGraphFetch] = useState<{ key: string; data: GraphData } | null>(null);
+  // A fetch that failed, and why: said where the graph would be. The banner is about the
+  // dashboard's own data, and goes at the next poll that answers.
+  const [graphFailed, setGraphFailed] = useState<{ key: string; why: string } | null>(null);
   // Triage: hide suppressed paths by default; bump reloadKey to refetch after a
   // suppress / un-suppress so the board reflects the decision immediately.
   const [showSuppressed, setShowSuppressed] = useState(false);
@@ -103,8 +111,9 @@ export default function App() {
   // would push a duplicate entry and trap the reader in their own history.
   useEffect(() => {
     const onHashChange = () => {
-      const { view, pathId } = parseHash(window.location.hash);
+      const { view, pathId, commit } = parseHash(window.location.hash);
       setViewState(view);
+      if (view === "verdict") setCommit(commit ?? null);
       // A hash that names no route leaves the choice alone: back from #accuracy to #paths
       // should find the route that was open, not the top of the list.
       if (pathId) setSelectedPathId(pathId);
@@ -115,7 +124,8 @@ export default function App() {
 
   // Command palette shortcuts. Search moved off the nav and onto the keyboard, so
   // it has to answer to the chord people already try (⌘K / Ctrl-K) and close on
-  // escape like every other palette they use.
+  // escape like every other palette they use. "?" lists every key, as it does on most
+  // sites that have any; the route list's own keys live in AttackPathList.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -123,6 +133,10 @@ export default function App() {
         setSearchOpen((v) => !v);
       } else if (e.key === "Escape") {
         setSearchOpen(false);
+        setShortcutsOpen(false);
+      } else if (e.key === "?" && plainKey(e)) {
+        e.preventDefault();
+        setShortcutsOpen((v) => !v);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -131,16 +145,23 @@ export default function App() {
 
   useEffect(() => {
     let alive = true;
-    let lastFp = "";
+    let shown: string | null = null; // the fingerprint of the data on screen
+    let loading = false;
 
-    const refreshFull = () =>
-      fetchDashboard(app || undefined)
-        .then((d) => {
-          if (!alive) return;
-          setData(d);
-          setError(null);
-        })
-        .catch((e) => alive && setError(String(e.message ?? e)));
+    const load = async (fp: string) => {
+      if (loading) return; // one at a time: on a large estate a full load outlasts a poll
+      loading = true;
+      try {
+        const d = await fetchDashboard(app || undefined);
+        if (!alive) return;
+        setData(d);
+        setError(null);
+        // Only now: a load that failed is owed another, however still the graph is.
+        shown = fp;
+      } finally {
+        loading = false;
+      }
+    };
 
     // The temporal view is light and evolves on a steady graph, so poll it on its
     // own cadence rather than only on the (heavy) dashboard refetch.
@@ -149,37 +170,27 @@ export default function App() {
         .then((h) => alive && setHistory(h))
         .catch(() => {});
 
-    // Poll the cheap fingerprint; only re-pull the full dashboard when it moves.
+    // Poll the cheap fingerprint; only re-pull the full dashboard when it moves. Asked
+    // before the data, never after: a change between the two is then seen by the next poll.
     const poll = () =>
       fetchStatus()
         .then((s) => {
           if (!alive) return;
           if (s.analyzedAt) setAnalyzedAt(s.analyzedAt);
           setPruned({ nodes: s.prunedNodes ?? 0, edges: s.prunedEdges ?? 0 });
-          const fp = `${s.version}:${s.passes}`;
-          if (fp !== lastFp) {
-            lastFp = fp;
-            return refreshFull();
-          }
+          const fp = statusFingerprint(s);
+          if (fp !== shown) return load(fp);
+          // Nothing moved, and the backend answers: what went wrong before is over.
+          setError(null);
         })
-        .catch((e) => alive && setError(String(e.message ?? e)));
+        .catch((e) => alive && setError(trouble(e)));
 
-    // Initial: one full load, then prime the fingerprint so polls stay cheap.
-    refreshFull().then(() =>
-      fetchStatus()
-        .then((s) => {
-          lastFp = `${s.version}:${s.passes}`;
-          if (!alive) return;
-          if (s.analyzedAt) setAnalyzedAt(s.analyzedAt);
-          setPruned({ nodes: s.prunedNodes ?? 0, edges: s.prunedEdges ?? 0 });
-        })
-        .catch(() => {}),
-    );
-    refreshHistory();
-    const t = setInterval(() => {
+    const refresh = () => {
       poll();
       refreshHistory();
-    }, POLL_MS);
+    };
+    refresh();
+    const t = setInterval(refresh, POLL_MS);
     return () => {
       alive = false;
       clearInterval(t);
@@ -207,6 +218,8 @@ export default function App() {
     [allPaths, showSuppressed],
   );
   const suppressedCount = useMemo(() => allPaths.filter((p) => p.suppressed).length, [allPaths]);
+  // The routes the list has a page for: what "Other routes to ..." can open.
+  const listedIds = useMemo(() => new Set(allPaths.map((p) => p.id)), [allPaths]);
 
   const { highlightNodes, highlightEdges } = useMemo(() => {
     const n = new Set<string>();
@@ -227,6 +240,10 @@ export default function App() {
   // seconds would re-lay the canvas out under the reader's hands.
   const routeKey = selected?.nodes.map((n) => n.id).join("\u0000") ?? "";
   const routeIds = useMemo(() => (routeKey ? routeKey.split("\u0000") : undefined), [routeKey]);
+  const graphKey = `${app}\u0001${routeKey}`;
+  const graphData = graphFetch && graphFetch.key === graphKey ? graphFetch.data : null;
+  const graphTrouble = graphFailed?.key === graphKey ? graphFailed.why : null;
+  const graphLoading = graphOpen && !!routeIds && !graphData && !graphTrouble;
 
   const pathNeighbourhood = useMemo(() => {
     if (!graphData || !selected) return { nodes: [], edges: [] };
@@ -242,22 +259,28 @@ export default function App() {
     };
   }, [graphData, selected]);
 
-  // The environment graph is fetched only when someone opens it on a route, and
-  // kept afterwards so toggling back is instant. Pulling it on every dashboard
-  // poll is what made a real estate (thousands of nodes) time the request out.
+  // The graph is fetched only when someone opens it on a route, and only that route's
+  // neighbourhood: the server sends the route's nodes and the nodes one hop from them
+  // (graph(around:)), however large the estate. It used to send the whole environment for
+  // this page to cut down - on a real estate, tens of thousands of nodes to draw a dozen.
+  // The last neighbourhood is kept, so toggling back to the same route is instant. A
+  // response for a route or scope no longer shown is dropped (`stale`), and the effect
+  // fetches the one that is.
   useEffect(() => {
-    if (!graphOpen || graphData || graphInFlight.current) return;
-    graphInFlight.current = true;
-    setGraphLoading(true);
-    const forApp = app;
-    fetchGraph(app || undefined)
-      .then((data) => setGraphFetch({ app: forApp, data }))
-      .catch((e) => setError(String(e.message ?? e)))
-      .finally(() => {
-        graphInFlight.current = false;
-        setGraphLoading(false);
-      });
-  }, [graphOpen, graphData, app]);
+    if (!graphOpen || !routeIds || graphData) return;
+    let stale = false;
+    fetchGraph(app || undefined, routeIds).then(
+      (data) => {
+        if (!stale) setGraphFetch({ key: graphKey, data });
+      },
+      (e) => {
+        if (!stale) setGraphFailed({ key: graphKey, why: trouble(e) });
+      },
+    );
+    return () => {
+      stale = true;
+    };
+  }, [graphOpen, graphData, graphKey, app, routeIds]);
 
   // On a phone the list and the detail share one scrolling column, list first - so choosing
   // a route changed something below every other route, and nothing the user could see
@@ -286,6 +309,14 @@ export default function App() {
     setViewState("paths");
     window.location.hash = hashFor("paths", id);
     showDetail();
+  };
+
+  // The verdict page, for a commit or for the form that asks for one. A navigation like any
+  // other, so back returns to where it started.
+  const openVerdict = (c: CommitRef | null) => {
+    setCommit(c);
+    setViewState("verdict");
+    window.location.hash = hashFor("verdict", null, c);
   };
 
   const meta = VIEW_META[view];
@@ -366,7 +397,7 @@ export default function App() {
           <div className="flex flex-wrap items-center gap-2">
             {error && (
               <span className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[12px] text-amber-700">
-                backend unreachable: {error}
+                {error}
               </span>
             )}
             {view === "today" && intro.dismissed && (
@@ -377,19 +408,27 @@ export default function App() {
           </div>
         </header>
 
-        {!data && !error && (
+        {view === "verdict" && (
+          // Not behind the dashboard's own data: it asks for one commit, and a developer who
+          // arrives from a check needs the answer, not the estate loading first.
+          <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-6 sm:px-8">
+            <CommitVerdictView commit={commit} analyzedAt={analyzedAt} onLookup={openVerdict} onOpenPath={openPath} />
+          </div>
+        )}
+
+        {view !== "verdict" && !data && !error && (
           <div className="min-h-0 flex-1 px-4 pb-6 sm:px-8">
             <DashboardSkeleton />
           </div>
         )}
 
-        {data && data.posture.nodes === 0 && (
+        {view !== "verdict" && data && data.posture.nodes === 0 && (
           <div className="min-h-0 flex-1 px-4 pb-6 sm:px-8">
             <EmptyState />
           </div>
         )}
 
-        {data && data.posture.nodes > 0 && (
+        {view !== "verdict" && data && data.posture.nodes > 0 && (
           <div className="min-h-0 flex-1 px-4 pb-6 sm:px-8">
             {view === "today" && (
               <div className="flex h-full min-h-0 flex-col gap-4 overflow-y-auto pr-1">
@@ -431,6 +470,12 @@ export default function App() {
                       Show suppressed ({suppressedCount})
                     </label>
                   )}
+                  {/* Only where a keyboard is likely: a phone has no use for the hint. */}
+                  <p className="mb-2 hidden text-[12px] text-muted lg:block">
+                    Press{" "}
+                    <kbd className="rounded border border-edge px-1 text-[12px] text-slate-500">?</kbd> for keyboard
+                    shortcuts
+                  </p>
                   <AttackPathList
                     paths={visiblePaths}
                     selectedId={selected?.id ?? null}
@@ -438,6 +483,7 @@ export default function App() {
                       selectPath(p.id);
                       showDetail();
                     }}
+                    onMove={(p) => selectPath(p.id)}
                     onChanged={() => setReloadKey((k) => k + 1)}
                   />
                 </div>
@@ -469,7 +515,7 @@ export default function App() {
                           {routeLabel(selected)} in context
                           {pathNeighbourhood.nodes.length > 0 && (
                             <span className="text-slate-500">
-                              {" "}· {pathNeighbourhood.nodes.length} of {graphData?.nodes.length ?? 0} assets, one hop out
+                              {" "}· {pathNeighbourhood.nodes.length} of {graphData?.total ?? graphData?.nodes.length ?? 0} assets, one hop out
                             </span>
                           )}
                         </span>
@@ -486,16 +532,23 @@ export default function App() {
                       </div>
                       <div className="min-h-[24rem] flex-1">
                         <Suspense fallback={<div className="grid h-full place-items-center text-xs text-muted">Loading graph…</div>}>
-                          {graphLoading && !graphData && (
-                            <div className="grid h-full place-items-center text-xs text-muted">Loading the environment graph…</div>
+                          {graphLoading && (
+                            <div className="grid h-full place-items-center text-xs text-muted">Loading the graph around this route…</div>
                           )}
-                          <GraphCanvas
-                            nodes={pathNeighbourhood.nodes}
-                            edges={pathNeighbourhood.edges}
-                            highlightNodes={highlightNodes}
-                            highlightEdges={highlightEdges}
-                            route={routeIds}
-                          />
+                          {graphTrouble ? (
+                            // Not an empty canvas: that reads as a route with nothing around it.
+                            <div role="alert" className="grid h-full place-items-center px-4 text-center text-xs text-flag">
+                              The graph around this route could not be loaded: {graphTrouble}
+                            </div>
+                          ) : (
+                            <GraphCanvas
+                              nodes={pathNeighbourhood.nodes}
+                              edges={pathNeighbourhood.edges}
+                              highlightNodes={highlightNodes}
+                              highlightEdges={highlightEdges}
+                              route={routeIds}
+                            />
+                          )}
                         </Suspense>
                       </div>
                     </div>
@@ -505,12 +558,19 @@ export default function App() {
                       onShowInGraph={() => {
                         // The button sits at the foot of a long detail. The graph that
                         // replaces it is shorter, so without this a phone is left
-                        // scrolled past it, looking at nothing.
+                        // scrolled past it, looking at nothing. Opening it again is
+                        // asking again, after a fetch that failed too.
+                        setGraphFailed(null);
                         setGraphOpen(true);
                         showDetail();
                       }}
                       onTriaged={reload}
                       aiEnabled={data.aiEnabled}
+                      isListed={(id) => listedIds.has(id)}
+                      onOpenPath={(id) => {
+                        selectPath(id);
+                        showDetail();
+                      }}
                     />
                   ) : (
                     <div className="rounded-xl border border-edge bg-panel shadow-card p-6 text-sm text-slate-500">
@@ -543,6 +603,8 @@ export default function App() {
             )}
           </div>
         )}
+
+        <EngineVersion live={!error} />
       </main>
 
       <BottomBar
@@ -551,6 +613,8 @@ export default function App() {
         pathCount={data?.posture.activePaths ?? 0}
         aiEnabled={data?.aiEnabled ?? false}
       />
+
+      {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />}
 
       {searchOpen && (
         <div

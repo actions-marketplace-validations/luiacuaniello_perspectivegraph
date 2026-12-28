@@ -60,14 +60,15 @@
     },
     {
       "id": 5,
-      "title": "Analyzer pass time (p50 / p95)",
+      "title": "Analyzer pass time (p50 / p95, and its simulation)",
       "type": "timeseries",
       "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
       "targets": [
         { "refId": "A", "legendFormat": "p50", "expr": "histogram_quantile(0.50, sum(rate(perspectivegraph_analyzer_pass_seconds_bucket[10m])) by (le))" },
-        { "refId": "B", "legendFormat": "p95", "expr": "histogram_quantile(0.95, sum(rate(perspectivegraph_analyzer_pass_seconds_bucket[10m])) by (le))" }
+        { "refId": "B", "legendFormat": "p95", "expr": "histogram_quantile(0.95, sum(rate(perspectivegraph_analyzer_pass_seconds_bucket[10m])) by (le))" },
+        { "refId": "C", "legendFormat": "p95 risk simulation", "expr": "histogram_quantile(0.95, sum(rate(perspectivegraph_analyzer_risk_seconds_bucket[10m])) by (le))" }
       ]
     },
     {
@@ -89,7 +90,7 @@
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
       "targets": [
-        { "refId": "A", "legendFormat": "{{source}} {{result}}", "expr": "sum(rate(perspectivegraph_connector_runs_total[10m])) by (source, result)" }
+        { "refId": "A", "legendFormat": "{{source}} {{result}}", "expr": "sum(rate(perspectivegraph_connector_runs_total[30m])) by (source, result)" }
       ]
     },
     {
@@ -125,6 +126,28 @@
       "targets": [
         { "refId": "A", "legendFormat": "nodes", "expr": "sum(rate(perspectivegraph_graph_pruned_nodes_total[10m]))" },
         { "refId": "B", "legendFormat": "edges", "expr": "sum(rate(perspectivegraph_graph_pruned_edges_total[10m]))" }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Tenants analysed, per replica",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 28, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "legendFormat": "{{instance}}", "expr": "sum(perspectivegraph_analyzer_tenants) by (instance)" }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Checks / min by tenant (a pass, or the graph found unchanged)",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 28, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "targets": [
+        { "refId": "A", "legendFormat": "{{tenant}}", "expr": "sum(rate(perspectivegraph_analyzer_checks_total[15m])) by (tenant) * 60" }
       ]
     }
   ]

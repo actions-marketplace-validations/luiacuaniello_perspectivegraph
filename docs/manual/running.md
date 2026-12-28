@@ -1,6 +1,6 @@
 # Running it: freshness, backup and scaling
 
-*Part of the [PerspectiveGraph manual](../MANUAL.md).* Keeping the graph fresh, backing it up and restoring it, and scaling the analyzer.
+*Part of the [PerspectiveGraph manual](../MANUAL.md).* Keeping the graph fresh, backing it up and restoring it, scaling the analyzer, and tracing what it does.
 
 ## Operating it: freshness, backup & DR
 
@@ -46,7 +46,7 @@ forever. Three things keep the graph honest over time.
 
 - **Staleness pruning (`GRAPH_TTL`).** Every node and edge is stamped with a
   `last_seen` time on each observation. When `GRAPH_TTL` is set, the analyzer
-  (leader-only, on a derived cadence ≈ TTL/6) removes anything not re-observed
+  (on the replica holding the tenant, on a derived cadence ≈ TTL/6) removes anything not re-observed
   within the window, so a **departed asset stops generating phantom paths**.
   Pruning a node detaches its edges; elements that predate the stamp are
   *grandfathered* (never pruned) so turning the feature on can't wipe legacy
@@ -62,25 +62,33 @@ forever. Three things keep the graph honest over time.
   Prometheus has `perspectivegraph_graph_pruned_{nodes,edges}_total`.
 
 - **The graph is *derived* state - that's your DR story.** Everything in
-  Postgres+AGE is reconstructible by re-ingesting the source feeds, so a lost
+  the graph is reconstructible by re-ingesting the source feeds, so a lost
   database is a *re-seed*, not a data-loss event. Back up Postgres for history
-  and convenience (`pg_dump` of the AGE-extended database, or a managed
-  Postgres's PITR/replica); restore, or just re-run the collectors, to recover.
+  and convenience (`pg_dump` of the database, or a managed Postgres's
+  PITR/replica); restore, or just re-run the collectors, to recover.
   For HA, run Postgres as a managed/replicated service (the chart can point at an
-  external one) - the backend is stateless and horizontally scalable, and
-  leader election already ensures only one replica fires side-effects.
+  external one) - the backend keeps no state of its own and runs as several
+  replicas. Each tenant is analysed by one of them, which publishes its passes for
+  the others to serve and fires its side effects; with several tenants the replicas
+  share the analysis out ([SCALE.md](../SCALE.md#scaling-out-replicas)).
 
 ### Scaling the analyzer
 
-The per-pass cost stays flat as the graph grows, with three layers you can tune:
+A pass is pathfinding plus a Monte Carlo simulation of the risk, and the simulation is
+most of it: on eight cores, 1.9 s of a 2.1 s pass on a 10k-node graph, and 21.6 s of
+22.4 s at 100k nodes ([SCALE.md](../SCALE.md#how-the-cost-grows) has the table and the sizing). The
+pass hands its paths to the merge gate before it simulates, so the gate and the alerts
+never wait for the simulation; the dashboard moves to the pass when it is complete, paths
+and risk together. Three layers you can tune:
 
 - **Change-detection (always on).** A pass is skipped entirely when nothing was
   written since the last one - a steady graph costs almost nothing.
-- **Parallel pathfinding (on by default).** Each internet-exposed entry point gets
-  an independent shortest-path search, fanned out across `ANALYZER_WORKERS`
-  goroutines (default = number of CPUs). The result is identical regardless of
-  worker count, so it's a pure speedup - ~2.9× at 8 workers on a 10k-node /
-  64-seed benchmark (`make bench`).
+- **Parallel passes (on by default).** Each internet-exposed entry point gets an
+  independent shortest-path search, and the simulation's trials are split into
+  runs, both fanned out across `ANALYZER_WORKERS` goroutines (default = number of
+  CPUs). The result is identical regardless of worker count, so it's a pure
+  speedup - about five times on the simulation at 8 workers on a 10k-node graph
+  (`make bench`).
 - **Incremental snapshotting (opt-in, `ANALYZER_INCREMENTAL=true`).** Instead of
   re-reading the whole graph each pass, the analyzer keeps it resident and patches
   it with just what changed since the last pass (filtered on the same `last_seen`
@@ -94,14 +102,61 @@ The per-pass cost stays flat as the graph grows, with three layers you can tune:
   ```
 
   Scale visibility on `/metrics`: graph size (`perspectivegraph_analyzer_graph_{nodes,edges}`),
-  snapshot mode (`..._snapshots_total{mode="full|delta"}`), and pathfinding latency
-  (`..._pathfind_seconds`). To load-test end-to-end, post a large synthetic attack
+  snapshot mode (`..._snapshots_total{mode="full|delta"}`), pathfinding latency
+  (`..._pathfind_seconds`) and the simulation's (`..._risk_seconds`), and how many API
+  requests shared one read of the graph (`perspectivegraph_api_snapshot_reads_total{result="read|shared"}`).
+  To load-test end-to-end, post a large synthetic attack
   surface with `make seed-load` (or `perspectivegraph genload --seeds 64 --width 1000 …`).
 
 > **On Apache AGE (an honest caveat).** AGE is a younger, less battle-tested
-> extension than core Postgres. PerspectiveGraph de-risks leaning on it: node and
-> edge analysis runs over an in-process snapshot by default (the DB is storage,
-> not the query engine, unless you opt into `ANALYZER_DB_PATHS`), the in-memory
-> and AGE stores are held to one shared contract-test suite, and `GRAPH_STRICT`
-> makes a misconfigured DB fail loudly. Because the graph is rebuildable, an AGE
-> issue is an availability concern, not a correctness or data-durability one.
+> extension than core Postgres, and it is deprecated: since 1.44.0 a new install
+> keeps its graph in plain tables, and 2.0.0 removes AGE
+> ([Upgrading](../UPGRADING.md#plain-tables-are-the-default-and-apache-age-is-deprecated)
+> has the move). While an install stays on it, PerspectiveGraph de-risks leaning on
+> it: node and edge analysis runs over an in-process snapshot by default (the DB is
+> storage, not the query engine, unless you opt into `ANALYZER_DB_PATHS`), the
+> in-memory, plain-table and AGE stores are held to one shared contract-test suite,
+> and `GRAPH_STRICT` makes a misconfigured DB fail loudly. Because the graph is
+> rebuildable, an AGE issue is an availability concern, not a correctness or
+> data-durability one.
+
+## Tracing
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` (Helm `tracing.endpoint`) to a collector's OTLP/HTTP
+address, and the backend sends it spans; [the configuration reference](configuration.md#tracing)
+has the other settings. What a trace holds:
+
+- **A report, end to end.** The ingest request is a server span, `POST /ingest/{source}`.
+  Publishing it is a producer span, `publish <subject>`, and every message carries the
+  trace in its headers (W3C `traceparent`), so its handling joins the same trace in
+  whichever replica takes the message: a consumer span, `process <subject>`, with the graph
+  write under it, `graph.apply`. A redelivery is another consumer span with a higher
+  `messaging.delivery.attempt`, and a write whose edges wait for an endpoint is marked
+  `perspectivegraph.edges_waiting`.
+- **The caller's trace.** A request that arrives with a `traceparent` - a CI pipeline that
+  traces its own steps - makes the ingest a child of the caller's span, so the scan, the
+  upload and the engine's work read as one trace. Under the default sampler, the caller's
+  decision to record it or not is followed.
+- **An analysis pass.** Each pass that reads the graph is a trace of its own,
+  `analyzer.pass`, with the tenant, the graph version it read, whether this replica holds
+  the tenant (`perspectivegraph.holder`, see [Scaling out](../SCALE.md#scaling-out-replicas))
+  and how many paths it found. Under it: `graph.snapshot` (the read, with its node and edge
+  counts), `analyzer.pathfind` and `analyzer.simulate`. A pass skipped because nothing
+  changed records nothing.
+- **Every API request**, as a server span named after its route. `/healthz` and `/metrics`
+  are left out: probes and scrapes would bury the rest.
+
+A log line written inside a recorded span carries its `trace_id` and `span_id`, which is
+what a log search and a trace viewer join on.
+
+Spans leave in batches - every five seconds, or 512 at a time - from a queue of 2,048. An
+export refused with a 429, 502, 503 or 504, or cut off on the way, is tried again - four
+attempts within ten seconds, honouring `Retry-After`; any other refusal is not. When the queue is full a span
+is dropped rather than slow anything down. `perspectivegraph_tracing_spans_total{outcome}`
+counts the spans `exported`, `dropped` and `failed`, and a failing collector is logged once
+a minute. On shutdown the backend exports what is still queued, waiting five seconds at
+most.
+
+The exporter speaks OTLP over HTTP with protobuf, and nothing else: point it at the
+collector's OTLP/HTTP port, 4318 by default, not gRPC's 4317. It is written for this
+engine, so tracing adds no dependency to the build.

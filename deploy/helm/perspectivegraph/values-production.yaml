@@ -1,7 +1,8 @@
-# Production values for the PerspectiveGraph chart - a secure-by-default starting
-# point. It inverts every demo default that is unsafe beyond a trusted boundary:
-# authentication and ingest HMAC on, TLS everywhere, an external managed
-# Postgres+AGE, durable audit log, and secrets sourced from your own manager.
+# Production values for the PerspectiveGraph chart. The chart's own defaults already run
+# the production profile - an authenticated API, signed ingest, a database and a broker
+# closed to everything but the backend - and this file goes the rest of the way for a
+# deployment beyond a trusted boundary: TLS everywhere, an external managed PostgreSQL,
+# a durable audit log, and secrets sourced from your own manager.
 #
 #   helm upgrade --install perspectivegraph deploy/helm/perspectivegraph \
 #     -f deploy/helm/perspectivegraph/values-production.yaml \
@@ -36,7 +37,7 @@ backend:
   # pass that overruns ANALYZER_INTERVAL is the failure this sizing exists to avoid. The
   # request is what reserves the CPU; the limit would only throttle it.
   resources:
-    requests: { cpu: "250m", memory: "512Mi" }
+    requests: { cpu: "500m", memory: "512Mi" }
     limits: { memory: "2Gi" }
   # In-pod HTTPS. Leave off if you terminate TLS at the ingress (below); enable for
   # a zero-proxy / service-mesh-passthrough setup, pointing at a kubernetes.io/tls Secret.
@@ -46,11 +47,12 @@ backend:
   # Pin the wait helper image by digest in security-sensitive clusters.
   waitImage: busybox:1.37@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028
 
-# Bring your own managed, encrypted Postgres with the Apache AGE extension (the
-# bundled demo image has no TLS, so it cannot satisfy sslMode: verify-full) - or, where no
-# managed service offers AGE (AWS, GCP), add --set postgres.cloudnativepg.enabled=true and
-# the CloudNativePG operator runs it in the cluster, replicated and with verified TLS;
-# externalHost and the password below are then not used (docs/manual/kubernetes.md).
+# Bring your own managed, encrypted PostgreSQL - any will do, the graph goes into plain
+# tables (the bundled demo image has no TLS, so it cannot satisfy sslMode: verify-full) -
+# or add --set postgres.cloudnativepg.enabled=true and the CloudNativePG operator runs it in
+# the cluster, replicated and with verified TLS: on AWS and GCP, the way to keep a graph
+# still in Apache AGE. externalHost and the password below are then not used
+# (docs/manual/kubernetes.md).
 postgres:
   enabled: false
   externalHost: db.internal # REQUIRED: change to your managed instance

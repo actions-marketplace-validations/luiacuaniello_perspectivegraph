@@ -11,14 +11,23 @@ import (
 )
 
 type Config struct {
-	// Graph core (Postgres + Apache AGE)
+	// Graph core: PostgreSQL, the graph kept in plain tables or in Apache AGE, which is
+	// deprecated and leaves in 2.0.0. GraphStore is GRAPH_STORE: "auto" (where the install's
+	// graphs are: AGE while it holds them and the plain tables none, plain tables otherwise),
+	// "tables" or "age" (docs/adr/0001-graph-storage.md). AGEGraph names the graph, and every
+	// tenant's is named after it, in either store.
 	PostgresDSN string
+	GraphStore  string
 	AGEGraph    string
 
-	// Event bus (NATS JetStream)
-	NATSURL     string
-	NATSStream  string
-	NATSSubject string
+	// Event bus (NATS JetStream): a NATS server of its own at NATSURL, or, with
+	// NATSEmbeddedDir set, one inside this process keeping its store in that directory - for
+	// a deployment of one process. NATSURL's default applies only when the bus is not
+	// embedded, so the two both set is the operator's doing, and startup refuses it.
+	NATSURL         string
+	NATSEmbeddedDir string
+	NATSStream      string
+	NATSSubject     string
 	// NATS transport security (file paths, off by default). NATSTLSCAFile trusts a
 	// private CA for server-auth TLS (use with a tls:// NATS_URL); NATSTLSCertFile +
 	// NATSTLSKeyFile add a client cert for mutual TLS. Service-mesh users can leave
@@ -52,6 +61,19 @@ type Config struct {
 	// Empty (default) keeps the historical behaviour, since /metrics on the API port is
 	// declared stable surface; bind it to an internal interface in production.
 	MetricsAddr string
+
+	// Tracing: OpenTelemetry spans over OTLP/HTTP (protobuf), off until an endpoint is
+	// set. The keys are the OpenTelemetry SDK's own (see internal/tracing), so a platform
+	// that sets them for every workload configures this one too. OTelHeaders is read as a
+	// secret: a hosted backend takes its API key there.
+	OTelEndpoint           string
+	OTelTracesEndpoint     string
+	OTelHeaders            string
+	OTelProtocol           string
+	OTelServiceName        string
+	OTelSampler            string
+	OTelSamplerArg         string
+	OTelResourceAttributes string
 
 	// TLS for the API + ingest servers. When both are set the servers speak HTTPS
 	// (TLS >= 1.2) directly; empty (the default) serves plain HTTP, expecting TLS
@@ -108,8 +130,8 @@ type Config struct {
 	HFModel   string
 	HFBaseURL string
 
-	// DashboardURL, when set, deep-links a PR check back to the dashboard
-	// (target_url on the GitHub status). Optional.
+	// DashboardURL, when set, is the dashboard's address: a PR check's target_url opens
+	// that commit's verdict page there (#verdict/<owner>/<repo>/<sha>). Optional.
 	DashboardURL string
 	GitHubToken  string
 	GitHubAPIURL string
@@ -214,6 +236,13 @@ type Config struct {
 	// chain is rotated by whatever rotates your other log files (see OPERATIONS.md).
 	AuditRetention time.Duration
 
+	// AuditReadsWindow folds identical reads into the audit log: the first read of the
+	// attack map, the graph or the API by a principal is recorded at once, and the same
+	// read repeated within the window becomes one record counting the repeats, written at
+	// the window's end. A polling dashboard otherwise wrote a record every few seconds per
+	// user. Zero records every read as it happens.
+	AuditReadsWindow time.Duration
+
 	// Triage/suppression store (optional; file-backed). When set, analyst
 	// decisions to suppress a specific attack path (accept-risk / false-positive
 	// / mitigating-control / duplicate, with owner + optional expiry) persist
@@ -251,7 +280,7 @@ type Config struct {
 	// of APIRateRPS: every call there is a paid request to the model provider.
 	AIRatePerMin float64
 
-	// Graph core: when true, refuse to start if Apache AGE is unreachable
+	// Graph core: when true, refuse to start if the graph store is unreachable
 	// instead of silently falling back to the in-memory store.
 	GraphStrict bool
 
@@ -293,6 +322,8 @@ type Config struct {
 	// describe-* JSON, no credentials needed) or "sdk" (live AWS). AWSFixturesDir
 	// is the JSON directory for fixtures mode; AWSRegion / AWSRoleARN configure
 	// sdk mode (region, plus an optional cross-account read-only role to assume).
+	// AWS_ROLE_ARN is a name the SDK reads too, and in a pod with IRSA it is EKS that
+	// sets it: AWS_CONNECTOR_ROLE_ARN says the same and is the engine's alone.
 	AWSConnectorMode string
 	AWSFixturesDir   string
 	AWSRegion        string
@@ -330,7 +361,7 @@ type Config struct {
 	// the account lockout, and let it name a victim's address to lock that victim out.
 	//
 	// Set it when a proxy really is in front, or every request will look like it came
-	// from the proxy and one attacker's failures will lock out everybody at once.
+	// from the proxy and one attacker's guesses will lock out everybody at once.
 	TrustedProxyCIDRs []string
 
 	// GraphQLIntrospection controls whether __schema/__type may be queried:
@@ -342,14 +373,22 @@ type Config struct {
 
 	// StoreEncryptionKey encrypts the file-backed governance stores and the audit
 	// log at rest (AES-256-GCM). A 64-hex-char value is the raw key; anything else
-	// is a passphrase. Empty (default) → plaintext on disk.
+	// is a passphrase. Empty (default) → plaintext on disk. With a key, a record it did
+	// not seal is refused.
 	StoreEncryptionKey string
+
+	// StoreSealExisting seals, at startup and before the stores open, what they hold
+	// from before StoreEncryptionKey was set (STORE_SEAL_EXISTING, default false): the
+	// seal-stores subcommand for an engine that is hard to stop and run a command
+	// against, a Kubernetes pod. For one start - left on, every start seals whatever
+	// plaintext it finds.
+	StoreSealExisting bool
 
 	// ExportSigningKey is an Ed25519 private key (64-hex seed) used to sign the
 	// OSCAL/SIEM exports so a consumer can verify integrity + origin. Empty → unsigned.
 	ExportSigningKey string
 
-	// AuthLockoutThreshold: failed API auth attempts from one IP within a 5-minute
+	// AuthLockoutThreshold: different wrong API credentials from one IP within a 5-minute
 	// window before that IP is locked out (HTTP 429) for 15 minutes and an alert is
 	// logged + audited. 0 disables. ExfilAlertThreshold: attack-path views/exports
 	// by one principal within 5 minutes before an exfiltration alert fires. 0 disables.
@@ -379,9 +418,11 @@ func Load() Config {
 	sec := &secretReader{}
 	cfg := Config{
 		PostgresDSN: sec.get("POSTGRES_DSN", buildPostgresDSN(sec)),
+		GraphStore:  strings.ToLower(strings.TrimSpace(getenv("GRAPH_STORE", "auto"))),
 		AGEGraph:    getenv("AGE_GRAPH_NAME", "perspective"),
 
-		NATSURL:         getenv("NATS_URL", "nats://localhost:4222"),
+		NATSURL:         getenv("NATS_URL", ""),
+		NATSEmbeddedDir: getenv("NATS_EMBEDDED_DIR", ""),
 		NATSStream:      getenv("NATS_STREAM", "PERSPECTIVE"),
 		NATSSubject:     getenv("NATS_SUBJECT", "perspective.events.*"),
 		NATSTLSCAFile:   getenv("NATS_TLS_CA", ""),
@@ -395,6 +436,16 @@ func Load() Config {
 		APIAddr:     getenv("API_ADDR", ":8080"),
 		IngestAddr:  getenv("INGEST_ADDR", ":8081"),
 		MetricsAddr: getenv("METRICS_ADDR", ""),
+
+		OTelEndpoint:           getenv("OTEL_EXPORTER_OTLP_ENDPOINT", ""),
+		OTelTracesEndpoint:     getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", ""),
+		OTelHeaders:            sec.get("OTEL_EXPORTER_OTLP_HEADERS", ""),
+		OTelProtocol:           getenv("OTEL_EXPORTER_OTLP_PROTOCOL", ""),
+		OTelServiceName:        getenv("OTEL_SERVICE_NAME", ""),
+		OTelSampler:            getenv("OTEL_TRACES_SAMPLER", "parentbased_always_on"),
+		OTelSamplerArg:         getenv("OTEL_TRACES_SAMPLER_ARG", ""),
+		OTelResourceAttributes: getenv("OTEL_RESOURCE_ATTRIBUTES", ""),
+
 		TLSCertFile: getenv("TLS_CERT_FILE", ""),
 		TLSKeyFile:  getenv("TLS_KEY_FILE", ""),
 
@@ -467,6 +518,7 @@ func Load() Config {
 
 		AuditLogPath:      getenv("AUDIT_LOG_PATH", ""),
 		AuditRetention:    getdur("AUDIT_RETENTION", 0),
+		AuditReadsWindow:  getdurOrOff("AUDIT_READS_WINDOW", time.Minute),
 		SuppressionsPath:  getenv("SUPPRESSIONS_PATH", ""),
 		GovernanceBackend: getenv("GOVERNANCE_BACKEND", "file"),
 		HistoryPath:       getenv("HISTORY_PATH", ""),
@@ -492,7 +544,7 @@ func Load() Config {
 		AWSConnectorMode:  getenv("AWS_CONNECTOR_MODE", "fixtures"),
 		AWSFixturesDir:    getenv("AWS_FIXTURES_DIR", ""),
 		AWSRegion:         getenv("AWS_REGION", ""),
-		AWSRoleARN:        getenv("AWS_ROLE_ARN", ""),
+		AWSRoleARN:        getenv("AWS_CONNECTOR_ROLE_ARN", getenv("AWS_ROLE_ARN", "")),
 
 		AzureConnectorMode: getenv("AZURE_CONNECTOR_MODE", "fixtures"),
 		AzureFixturesDir:   getenv("AZURE_FIXTURES_DIR", ""),
@@ -507,6 +559,7 @@ func Load() Config {
 		GraphQLIntrospection: strings.ToLower(strings.TrimSpace(getenv("GRAPHQL_INTROSPECTION", ""))),
 
 		StoreEncryptionKey: sec.get("STORE_ENCRYPTION_KEY", ""),
+		StoreSealExisting:  getbool("STORE_SEAL_EXISTING", false),
 		ExportSigningKey:   sec.get("EXPORT_SIGNING_KEY", ""),
 
 		AuthLockoutThreshold: getint("AUTH_LOCKOUT_THRESHOLD", 50),
@@ -514,6 +567,9 @@ func Load() Config {
 
 		LogLevel:  getenv("LOG_LEVEL", "info"),
 		LogFormat: getenv("LOG_FORMAT", "text"),
+	}
+	if cfg.NATSURL == "" && cfg.NATSEmbeddedDir == "" {
+		cfg.NATSURL = "nats://localhost:4222"
 	}
 	cfg.SecretErrors = sec.errs
 	return cfg
@@ -642,6 +698,17 @@ func getfloat(key string, def float64) float64 {
 func getdur(key string, def time.Duration) time.Duration {
 	if v, ok := os.LookupEnv(key); ok && v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	return def
+}
+
+// getdurOrOff is getdur for a setting that zero turns off: "0" is zero, and a negative or
+// malformed value falls back to the default.
+func getdurOrOff(key string, def time.Duration) time.Duration {
+	if v, ok := os.LookupEnv(key); ok && v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d >= 0 {
 			return d
 		}
 	}

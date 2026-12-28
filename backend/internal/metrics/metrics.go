@@ -26,6 +26,16 @@ var (
 		Help: "Always 1; the labels name the release and the Go toolchain of the running binary.",
 	}, []string{"version", "goversion"})
 
+	// GraphStoreInfo is 1, and its label names the store the graph is kept in, as BuildInfo's
+	// name the release: postgres-tables, apache-age, or memory-degraded when the database could
+	// not be opened. Apache AGE is deprecated and 2.0.0 removes it: the
+	// PerspectiveGraphApacheAGEDeprecated alert fires on a backend still keeping the graph there,
+	// and a migration is done once no replica reports it.
+	GraphStoreInfo = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "perspectivegraph_graph_store_info",
+		Help: "Always 1; the label names the store the graph is kept in: postgres-tables, apache-age (deprecated: 2.0.0 removes it), or memory-degraded (the database could not be opened, and nothing is persisted).",
+	}, []string{"backend"})
+
 	IngestEvents = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "perspectivegraph_ingest_events_total",
 		Help: "Events accepted at the ingest webhook, by source collector.",
@@ -98,6 +108,14 @@ var (
 		Buckets: prometheus.DefBuckets,
 	})
 
+	// AnalyzerRiskSeconds is the Monte Carlo's share of a pass: on a large graph most of it.
+	// The paths are published before it starts, so it delays the risk figure, not the paths.
+	AnalyzerRiskSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{
+		Name:    "perspectivegraph_analyzer_risk_seconds",
+		Help:    "Duration of the risk simulation within a pass (Monte Carlo over ANALYZER_WORKERS).",
+		Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300},
+	})
+
 	// Snapshot acquisition cost and mode: a full re-read of the graph vs an
 	// incremental delta patched onto the in-process cache (the scale win on a
 	// large, slowly-changing graph).
@@ -111,6 +129,31 @@ var (
 		Name: "perspectivegraph_analyzer_snapshots_total",
 		Help: "Snapshot acquisitions by mode (full|delta).",
 	}, []string{"mode"})
+
+	// AnalyzerTenants is how many tenants this replica analyses. With leases the replicas
+	// share the tenants out, and one that analyses none serves the passes the others
+	// publish: a replica at 0 beside others above it is working.
+	AnalyzerTenants = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "perspectivegraph_analyzer_tenants",
+		Help: "Tenants this replica analyses; the others it serves from the passes their holders publish.",
+	})
+
+	// AnalyzerChecks counts, per tenant, the ticks at which the replica analysing it found
+	// its analysis current: a pass computed, or the graph unchanged since the last one. A
+	// tenant whose sum over the replicas stops moving is analysed by no one. Passes alone
+	// cannot say that: on a steady graph a pass runs once an hour.
+	AnalyzerChecks = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "perspectivegraph_analyzer_checks_total",
+		Help: "Analyzer ticks that found a tenant's analysis current (a pass computed, or the graph unchanged), by tenant.",
+	}, []string{"tenant"})
+
+	// AnalyzerPassesLoaded counts the passes this replica loaded rather than computed: those
+	// of the tenants another replica analyses, by view - the merge gate's, published as soon
+	// as the paths are known, and the rest of the API's, once the risk is.
+	AnalyzerPassesLoaded = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "perspectivegraph_analyzer_passes_loaded_total",
+		Help: "Passes loaded from the replica that computed them, by view (gate|complete).",
+	}, []string{"view"})
 
 	// GraphPendingEdges is how many edges wait for an endpoint no event has brought yet.
 	// A few that come and go are feeds arriving out of order; a number that only grows
@@ -142,6 +185,14 @@ var (
 		Name: "perspectivegraph_audit_pruned_records_total",
 		Help: "Audit records removed by retention (AUDIT_RETENTION), oldest first.",
 	})
+	// AuditWriteFailures counts the audit records not written as they were. Any increase
+	// is an action the log was meant to record and did not record whole: "tombstoned" when
+	// a stand-in kept the who and what in the chain, "lost" when nothing was written - a
+	// full disk, an unreachable database, a queue that overflowed.
+	AuditWriteFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "perspectivegraph_audit_write_failures_total",
+		Help: "Audit records not written as they were, by backend (file|postgres) and outcome: tombstoned (a stand-in record took their place in the chain) or lost (nothing was written).",
+	}, []string{"backend", "outcome"})
 
 	// AuthDenied counts refused credentials where the refusal is decided, by surface
 	// (api|ingest) and a short reason. The HTTP counter below records only status
@@ -175,6 +226,14 @@ var (
 		Help: "Heavy GraphQL analyses refused, by reason (budget|busy).",
 	}, []string{"reason"})
 
+	// APISnapshotReads counts the API's reads of a tenant's graph: "read" when a request
+	// read the store, "shared" when it took a read another request had in flight. A high
+	// shared share is concurrent load the store did not have to carry.
+	APISnapshotReads = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "perspectivegraph_api_snapshot_reads_total",
+		Help: "API graph reads, by result (read|shared).",
+	}, []string{"result"})
+
 	ConnectorRuns = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "perspectivegraph_connector_runs_total",
 		Help: "Agentless connector collection runs, by source and result (ok|error).",
@@ -184,26 +243,44 @@ var (
 		Name: "perspectivegraph_connector_events_total",
 		Help: "Events emitted by agentless connectors, by source.",
 	}, []string{"source"})
+
+	// TracingSpans counts the sampled spans the tracer handled, when tracing is on: a
+	// trace viewer cannot show what it never received, so the losses are counted here.
+	TracingSpans = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "perspectivegraph_tracing_spans_total",
+		Help: "Sampled spans, by outcome: exported; dropped (the export queue was full, or the process was stopping); failed (the collector refused them or could not be reached).",
+	}, []string{"outcome"})
 )
 
 func init() {
 	reg.MustRegister(
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
-		BuildInfo,
+		BuildInfo, GraphStoreInfo,
 		IngestEvents, IngestNodes, IngestEdges,
 		NormalizeEvents, BrokerDeadLettered, BrokerConnected,
 		AnalyzerPasses, AnalyzerPassSeconds, AnalyzerCriticalPaths,
-		AnalyzerGraphNodes, AnalyzerGraphEdges, AnalyzerPathfindSeconds,
-		AnalyzerSnapshotSeconds, AnalyzerSnapshots,
+		AnalyzerGraphNodes, AnalyzerGraphEdges, AnalyzerPathfindSeconds, AnalyzerRiskSeconds,
+		AnalyzerSnapshotSeconds, AnalyzerSnapshots, AnalyzerTenants, AnalyzerChecks, AnalyzerPassesLoaded,
 		GraphPrunedNodes, GraphPrunedEdges, GraphPendingEdges, GraphSwept, GraphSweeps, AuditPrunedRecords,
-		HTTPRequests, APIHeavyRefused, AuthDenied, IngestSignatures,
-		ConnectorRuns, ConnectorEvents,
+		AuditWriteFailures, HTTPRequests, APIHeavyRefused, APISnapshotReads, AuthDenied, IngestSignatures,
+		ConnectorRuns, ConnectorEvents, TracingSpans,
 	)
 	// Both results exist from the first scrape, so a panel or a ratio reads 0 rather than
 	// "no data" on an instance that has not failed yet.
 	NormalizeEvents.WithLabelValues("ok")
 	NormalizeEvents.WithLabelValues("error")
+	APISnapshotReads.WithLabelValues("read")
+	APISnapshotReads.WithLabelValues("shared")
+	AnalyzerPassesLoaded.WithLabelValues("gate")
+	AnalyzerPassesLoaded.WithLabelValues("complete")
+	for _, outcome := range []string{"exported", "dropped", "failed"} {
+		TracingSpans.WithLabelValues(outcome)
+	}
+	for _, backend := range []string{"file", "postgres"} {
+		AuditWriteFailures.WithLabelValues(backend, "tombstoned")
+		AuditWriteFailures.WithLabelValues(backend, "lost")
+	}
 }
 
 // Handler serves the Prometheus exposition format for our registry.

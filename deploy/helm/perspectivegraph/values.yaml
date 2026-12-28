@@ -19,16 +19,21 @@ backend:
   # Requests/limits are REQUIRED for a production deployment. Left empty the pod is
   # BestEffort QoS: the kubelet evicts it first under node pressure, and an analyzer
   # pass over a large graph is exactly the memory spike that triggers that. Sized from
-  # the measured curve in docs/SCALE.md (a 100k-node pass allocates ~350 MB).
+  # the measured curve in docs/SCALE.md (a 100k-node pass allocates ~700 MB, and the
+  # CPU request is what keeps a pass inside ANALYZER_INTERVAL when the node is busy).
   resources: {}
     # requests:
     #   cpu: 500m
     #   memory: 512Mi
     # limits:
     #   memory: 2Gi   # no cpu limit: throttling an analyzer pass only lengthens it
-  # Deployment profile. "production" makes the backend refuse to start unless both
-  # the API and ingest are authenticated; "demo" keeps the permissive default.
-  env: demo
+  # Deployment profile. "production", the default, makes the backend refuse to start
+  # unless both the API and ingest are authenticated - and the chart refuses to render
+  # until it is told where those credentials come from: secrets.generate,
+  # secrets.existingSecret, or auth.* together with ingest.* below. "demo" is the
+  # permissive profile - an open API, unsigned ingest - for a trial inside a cluster you
+  # trust, and it has to be asked for by name.
+  env: production
   logLevel: info
   # text (human) or json (log pipelines). Production should be json.
   logFormat: text
@@ -38,21 +43,25 @@ backend:
   # Move Prometheus /metrics off the API port, e.g. "127.0.0.1:9090". See
   # docs/OPERATIONS.md - the series carry a tenant label.
   metricsAddr: ""
-  # Reverse proxies in front of the backend (CIDRs or addresses, comma-separated).
-  # Empty = trust none: per-IP controls key on the peer and X-Forwarded-For is ignored.
-  # An ingress DOES sit in front in this chart, so set it to the ingress controller's
-  # pod CIDR if you want per-client rate limiting and lockout rather than per-ingress.
   # "on" | "off" | "" (follow the auth posture: on while open, off once authenticated).
   graphqlIntrospection: ""
+  # Reverse proxies in front of the backend (CIDRs or addresses, comma-separated).
+  # Empty = trust none: per-IP controls key on the peer and X-Forwarded-For is ignored.
+  # In this chart two of them DO sit in front, the ingress controller and the dashboard's
+  # nginx, so set it to the pod CIDR that holds both if you want rate limiting and lockout
+  # per client rather than one for everybody who comes through them.
   trustedProxyCidrs: ""
+  # Different wrong credentials from one address before it is locked out (backend default 50).
   authLockoutThreshold: ""
   exfilAlertThreshold: ""
   coverageStaleAfter: ""
   graphStrict: ""
   analyzerInterval: 30s
-  # Scale knobs. analyzerWorkers bounds the per-seed pathfinding parallelism
-  # (0 = auto = CPUs; the result is identical, it only trades CPU for pass
-  # latency). analyzerIncremental keeps the graph resident and patches it with the
+  # Scale knobs. analyzerWorkers bounds how many cores a pass spreads over - the
+  # per-seed pathfinding and the risk simulation (0 = auto = CPUs; the result is
+  # identical, it only trades CPU for pass latency). Size backend.resources.requests.cpu
+  # with it: docs/SCALE.md derives the request from the pass's CPU time.
+  # analyzerIncremental keeps the graph resident and patches it with the
   # per-pass delta instead of re-reading it all each pass - the fetch-cost win on a
   # large AGE graph; off by default (trades memory for fetch cost).
   analyzerMaxHops: ""
@@ -129,10 +138,11 @@ service:
   ingestPort: 8081
   frontendPort: 80
 
-# In-cluster PostgreSQL + Apache AGE (graph core). To bring your own managed
-# Postgres set enabled=false and point externalHost/externalPort at it - the
-# instance must have the Apache AGE extension and the graph created (see
-# deploy/postgres/init-age.sql). auth.* is used for the external instance too.
+# In-cluster PostgreSQL (graph core), on an image that also carries Apache AGE, deprecated,
+# for a graph still kept there. To bring your own PostgreSQL set enabled=false and point
+# externalHost/externalPort at it - any will do: the backend keeps the graph in plain
+# tables and creates them itself. A graph still in AGE needs the extension and the graph
+# created (see deploy/postgres/init-age.sql). auth.* is used for the external instance too.
 postgres:
   enabled: true
   # Full libpq DSN; when set it bypasses host/port/user/password/db/sslMode.
@@ -172,8 +182,8 @@ postgres:
   # cluster: a primary with streaming replicas and automatic failover, TLS the backend
   # verifies (sslmode verify-full against the operator's CA), and - with the Barman Cloud
   # plugin - continuous backups to object storage with point-in-time recovery. It is what
-  # the bundled pod above is not, and the answer on AWS and GCP, whose managed PostgreSQL
-  # services do not offer Apache AGE.
+  # the bundled pod above is not, and on AWS and GCP the way to keep a graph still in
+  # Apache AGE, which their managed PostgreSQL services do not offer.
   #
   # Install the operator first, once per cluster (https://cloudnative-pg.io); the chart
   # creates a Cluster resource and refuses to render without the API to receive it. When
@@ -235,7 +245,7 @@ nats:
   # That userland was twenty of this image's twenty-three findings, two of them high; what
   # is left is the binary itself. A broker reachable from every workload in the namespace
   # is a poor place to keep a shell and a package manager it never uses.
-  image: nats:2.15.1-scratch@sha256:3af42719041e578167e4f14c67a01d2fdc3c2ee4a228ca8315c6c0e18e15fdac
+  image: nats:2.15.4-scratch@sha256:0991889c3f87631b510ecdf0cd0a93cc119bd4107c07f992419a1bd9349c6f7f
   stream: PERSPECTIVE
   subject: perspective.events.*
   # How long an event may wait unprocessed, and how long a dead-lettered one is kept.
@@ -272,8 +282,8 @@ opensearch:
   url: ""
 
 # Action layer: PR/MR commenters. Tokens go into a Secret; empty → dry-run.
-# dashboardUrl is the public dashboard base the PR comment / merge-gate status
-# links back to (e.g. https://perspectivegraph.example.com). Empty → no link.
+# dashboardUrl is the dashboard's public address (e.g. https://perspectivegraph.example.com):
+# a merge-gate commit status links to that commit's page there. Empty → no link.
 # Repositories the engine may write to: PR comments, merge-gate commit statuses
 # and remediation PRs, on GitHub and GitLab alike. Entries are "owner/repo" or
 # "owner/*". REQUIRED for any real write - the destination otherwise comes from
@@ -296,10 +306,10 @@ gitlab:
 
 # Agentless connectors (PULL ingestion). enabled is a list, e.g. ["aws","azure"];
 # empty ⇒ ingestion stays push-only. tenant tags pulled assets (multi-tenant
-# installs). The AWS connector defaults to fixtures; mode "sdk" uses the AWS SDK
-# (region + an assumable read-only roleArn via the pod's ambient credentials). The
-# Azure connector maps normalized `az` state onto the cloudnet shape; fixtures
-# default, "sdk" (azure-sdk-for-go) is the wired extension point.
+# installs). The AWS connector defaults to fixtures; mode "sdk" reads AWS itself, with
+# the role the pod has or with the roles in roleArn. The Azure connector maps normalized
+# `az` state onto the cloudnet shape; fixtures default, "sdk" (azure-sdk-for-go) is the
+# wired extension point.
 connectors:
   enabled: []
   interval: 15m
@@ -308,10 +318,14 @@ connectors:
   aws:
     mode: fixtures
     fixturesDir: ""
+    # The Region to read. On EKS, with a role bound to the service account, empty is the
+    # cluster's.
     region: ""
     # One role ARN, or several comma-separated (one per account) to pull a
     # multi-account estate in one pass; each account's assets are qualified with
-    # the account id AWS reports for its credentials.
+    # the account id AWS reports for its credentials. Empty reads the account of the
+    # role the pod has (serviceAccount, below). Only the accounts of the roles named
+    # are read, so to add others to that one, name the pod's role as well.
     roleArn: ""
   azure:
     mode: fixtures
@@ -354,9 +368,14 @@ scrubIngest: true
 # on graph exports. Both are secrets; empty ⇒ plaintext on disk / unsigned
 # exports. Generate with e.g. --set crypto.storeEncryptionKey="$(openssl rand -hex 32)".
 # A passphrase instead of 64 hex characters is refused with backend.env: production.
+# With a key, a record it did not seal is refused, so the backend does not start on stores
+# written to the persistence volume before the key was set. sealExisting seals them at the
+# next start: set it for one upgrade, check the backend's log says the stores were sealed,
+# then set it back to false - left on, every start seals whatever plaintext it finds.
 crypto:
   storeEncryptionKey: ""
   exportSigningKey: ""
+  sealExisting: false
 
 # Remediation ticketing: dispatch each new ticket to an external tracker
 # (Jira/GitHub/SOAR) over a webhook. Empty → local/dry-run (logged, tracked
@@ -376,11 +395,12 @@ secrets:
   existingSecret: ""
   # Fill every credential left empty with a generated one, kept across upgrades: an admin
   # API token (unless OIDC is set), the ingest HMAC secret, the at-rest encryption key and
-  # the export signing key. It is what lets `helm install -f values-production.yaml` start
-  # without a Secret prepared by hand - add --set secrets.existingSecret="" so the chart
-  # creates its own, and postgres.auth.password, which only an external database knows
-  # (under postgres.cloudnativepg the operator generates it). The release notes say how to
-  # read them back.
+  # the export signing key. It is the shortest of the choices a default install has to make
+  # (`helm install --set secrets.generate=true`), and what lets `helm install -f
+  # values-production.yaml` start without a Secret prepared by hand - add --set
+  # secrets.existingSecret="" so the chart creates its own, and postgres.auth.password,
+  # which only an external database knows (under postgres.cloudnativepg the operator
+  # generates it). The release notes say how to read them back.
   #
   # Only for `helm install` and `helm upgrade`, which can read the Secret they wrote. A
   # render without the cluster - `helm template`, Argo CD, Flux - draws new values every
@@ -403,11 +423,12 @@ serviceAccount:
   name: ""
   annotations: {}
 
-# A default install is UNAUTHENTICATED - acceptable only inside a trusted cluster
-# for a demo. PerspectiveGraph is a map of how to attack the org, so for ANY
-# deployment reachable beyond a trusted boundary set auth.apiTokens (and ideally
-# ingest.hmacSecret + persistence for the audit log). These land in the Secret;
-# an empty value means the control is OFF.
+# Who may read the attack map and write to it. PerspectiveGraph is a map of how to attack
+# the org, so the production profile (backend.env, the default) does not render until an
+# API credential and an ingest secret have a source: these values, secrets.generate, or
+# secrets.existingSecret. Only backend.env: demo runs without them, and then the API and
+# ingest are OPEN to whoever reaches the Service. These land in the Secret; an empty value
+# means the control is OFF.
 auth:
   # Bearer tokens → role[:tenant], comma-separated: "tok:viewer,tok2:admin:globex".
   # Empty ⇒ the read/write API is OPEN (no authentication). Generate with e.g.
@@ -426,6 +447,9 @@ auth:
   # SPA-facing coordinates the dashboard login gate reads from GET /auth/config to
   # run the Authorization-Code + PKCE flow; leave empty to keep the bearer-token
   # login. (issuer/audience/jwksUrl drive server-side token verification.)
+  # The page itself calls tokenUrl: the chart adds it to the dashboard's
+  # Content-Security-Policy, and the IdP must accept requests from the dashboard's origin
+  # and issue an access token that is a JWT for `audience` (docs/manual/security.md).
   oidc:
     issuer: ""
     audience: ""
@@ -488,6 +512,13 @@ persistence:
 # rotated instead (stop, move aside, start - see docs/OPERATIONS.md).
 auditRetention: ""
 
+# Repeated reads in the audit log. The first read of the attack map, the graph or the
+# API by a principal is recorded at once; the same read made again within the window is
+# counted, and the window ends with one record saying how many times and when - so a
+# dashboard polling every few seconds writes one record a minute, not a dozen. Empty
+# keeps the engine's default, "1m"; "0" records every read.
+auditReadsWindow: ""
+
 # Voluntary-disruption budget for the backend (and the frontend when it too runs more
 # than one replica). Off by default: on a single replica a budget can only either do
 # nothing or block node drains forever, so the chart refuses that combination rather
@@ -505,9 +536,10 @@ disruptionBudget:
 #
 #   file     - on the persistence PVC. One writer, so backend.replicas must stay 1 while
 #              persistence is on; the chart refuses to render otherwise.
-#   postgres - in POSTGRES_DSN, shared by every replica, and the audit chain moves there
-#              with them (appends serialise on an advisory lock, so replicas share one
-#              chain instead of forking it). The schema is created and upgraded on
+#   postgres - in POSTGRES_DSN, shared by every replica, and the audit log moves there
+#              with them, a chain per tenant (an append serialises on its chain's
+#              advisory lock, so replicas extend the same chains instead of forking
+#              them). The schema is created and upgraded on
 #              startup, under an advisory lock so several replicas starting together
 #              cannot collide. This is what lifts the single-replica ceiling - set
 #              persistence.enabled: false alongside it, since the PVC then holds nothing
@@ -543,18 +575,28 @@ graph:
   # no longer lists, and an element nobody asserts any more leaves the graph. false
   # keeps everything until ttl, as before 1.23.
   sweep: true
+  # Where the graph is kept (GRAPH_STORE). auto goes by where the install's graphs are:
+  # in Apache AGE while AGE holds any of them and the plain tables none, in plain tables
+  # otherwise - a new install's too, on the chart's own Postgres and CloudNativePG, which
+  # carry AGE, as on RDS, Aurora, Cloud SQL or AlloyDB, which do not. It decides for the
+  # whole install, and refuses to start when both stores hold graphs of it. tables or age
+  # names one; AGE is deprecated, and 2.0.0 removes it. A graph moves from AGE to plain
+  # tables with `perspectivegraph copy-graph -all`, with the backend scaled to 0
+  # (docs/UPGRADING.md, 1.44.0).
+  store: auto
 
 # NetworkPolicy: the bundled Postgres and NATS accept connections from the backend only.
-# Off by default because it does nothing on a CNI that does not enforce it and breaks
-# whatever else talked to them (a backup job - add it to postgresFrom); on in
-# values-production.yaml. backendFrom, when set, also limits who may call the backend's
-# API and ingest ports to the dashboard plus these peers - typically the ingress
-# controller's namespace:
+# On by default. It does nothing on a CNI that does not enforce it - which is why NATS
+# authenticates as well - and it cuts off whatever else talked to them: a backup job, say,
+# which goes in postgresFrom. It leaves the backend and the dashboard open to the cluster,
+# so the ingress controller reaches them wherever it runs. backendFrom, when set, also
+# limits who may call the backend's API and ingest ports to the dashboard plus these peers
+# - typically the ingress controller's namespace:
 #   backendFrom:
 #     - namespaceSelector:
 #         matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
 networkPolicy:
-  enabled: false
+  enabled: true
   postgresFrom: []
   backendFrom: []
 
@@ -591,7 +633,8 @@ threatIntel:
   kevFeedUrl: ""
   epssApiUrl: ""
 
-# KEV holdout calibration. Needs threatIntel and a path that survives restarts.
+# KEV holdout calibration. Needs threatIntel, and a path that survives restarts unless
+# governanceBackend is postgres (the forecasts then wait in the database).
 kevHoldout:
   enabled: ""
   path: ""
@@ -601,3 +644,29 @@ kevHoldout:
 alert:
   webhookUrl: ""
   webhookFormat: ""
+
+# OpenTelemetry tracing: spans over OTLP/HTTP (protobuf) to a collector - the
+# OpenTelemetry Collector, Jaeger, Tempo or a hosted backend. Off while endpoint and
+# tracesEndpoint are both empty. Each value sets the OpenTelemetry variable named in
+# docs/manual/configuration.md; empty leaves the backend's default.
+tracing:
+  # The collector's base URL; spans go to <endpoint>/v1/traces, e.g.
+  # "http://otel-collector.observability:4318".
+  endpoint: ""
+  # The traces URL in full, used as given; it wins over endpoint.
+  tracesEndpoint: ""
+  # Sent with every export: "key=value,key2=value2", values percent-encoded - where a
+  # hosted backend takes its API key, so it lands in the Secret (an existingSecret may
+  # carry OTEL_EXPORTER_OTLP_HEADERS, or leave it out).
+  headers: ""
+  # Only "http/protobuf" is spoken, and empty means it.
+  protocol: ""
+  # Empty: a service.name in resourceAttributes, else "perspectivegraph".
+  serviceName: ""
+  # always_on | always_off | traceidratio | parentbased_always_on (empty: the default)
+  # | parentbased_always_off | parentbased_traceidratio
+  sampler: ""
+  # The ratio a traceidratio sampler keeps, 0 to 1.
+  samplerArg: ""
+  # "key=value,..." describing the process, e.g. "deployment.environment.name=production".
+  resourceAttributes: ""

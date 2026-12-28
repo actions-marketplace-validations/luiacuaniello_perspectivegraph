@@ -154,7 +154,7 @@
 								"metrics"
 							]
 						},
-						"description": "Prometheus exposition: ingest/normalize/analyzer-pass/dead-letter counters + Go runtime. Scale metrics: perspectivegraph_analyzer_graph_{nodes,edges} (graph size), _analyzer_pathfind_seconds (parallel per-seed Dijkstra latency), _analyzer_snapshot_seconds + _analyzer_snapshots_total{mode=\"full|delta\"} (incremental snapshotting). Always open, unthrottled."
+						"description": "Prometheus exposition: ingest/normalize/analyzer-pass/dead-letter counters + Go runtime. Scale metrics: perspectivegraph_analyzer_graph_{nodes,edges} (graph size), _analyzer_pathfind_seconds (parallel per-seed Dijkstra latency), _analyzer_snapshot_seconds + _analyzer_snapshots_total{mode=\"full|delta\"} (incremental snapshotting). With replicas: _analyzer_tenants (the tenants a replica analyses) and _analyzer_checks_total{tenant} (a pass, or the graph found unchanged); the per-tenant gauges come from the replica analysing the tenant. Always open, unthrottled."
 					},
 					"response": []
 				},
@@ -208,7 +208,7 @@
 								"me"
 							]
 						},
-						"description": "What the bearer token (collection variable apiToken) resolved to: subject (the audit log's name for the caller - a fingerprint, never the token), role (viewer|operator|admin; absent when the API has no authentication), tenant, apps (when reads are scoped), anonymous (no credential presented) and canWrite (whether suppressions, tickets, verdicts and fix PRs would be accepted - admin only). Authenticated like the data: 401 for a missing or wrong token, which makes it the quickest check of a newly issued token. The dashboard reads it to disable the actions the server would refuse."
+						"description": "What the bearer token (collection variable apiToken) resolved to: subject (the audit log's name for the caller - a fingerprint, never the token), role (viewer|operator|admin; absent when the API has no authentication), tenant, apps (when reads are scoped), anonymous (no credential presented) and canWrite (whether suppressions, tickets, verdicts and fix PRs would be accepted - admin only). Authenticated like the data, which makes it the quickest check of a newly issued token. A refused credential says why in errors[0].extensions.code, here and on every authenticated path: missing_credential, invalid_credential, expired_credential and early_credential come with 401; insufficient_role and no_tenant with 403, for an account that is signed in and has no role or tenant here; unverified_credential with 503 and Retry-After, while the identity provider's keys cannot be fetched; locked with 429, after too many different wrong credentials from one address. A 403 without a code turns no credential away: the role does not allow the action, or a visitor of a published instance has to sign in for it (the gate, an AI answer). A 429 without one is the rate limit. The dashboard reads the answer to disable the actions the server would refuse."
 					}
 				}
 			]
@@ -846,6 +846,7 @@
 		},
 		{
 			"name": "GraphQL",
+			"description": "Every request here is a POST with a JSON body sent as `Content-Type: application/json`. That, and a GET carrying the query in its URL (`?query=`, with `variables` and `operationName` beside it), are the two ways the API reads a GraphQL request. Since 1.43.2 a body sent as `application/graphql`, as a form, as `text/plain` or with no content type is refused with 415, a POST that also names a query in its URL with 400, and another method with 405. Open `{{apiUrl}}/graphql` in a browser while the API is open to get the GraphiQL playground.",
 			"item": [
 				{
 					"name": "Dashboard (everything)",
@@ -869,11 +870,11 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "query Dashboard {\n  posture { criticalPaths runtimeConfirmed policyViolations nodes edges }\n  attackPaths {\n    id\n    score\n    runtimeConfirmed\n    directAccess\n    nodes { id label name internetExposed crownJewel crownJewelBasis classification secretsScrubbed runtimeAlert severity cvss }\n    priority\n    priorityLabel\n    priorityReason\n    steps { edgeType from to probability attack { id name tactic } }\n    remediations { title kind filename rationale content cut { from to type } }\n  }\n  invariantViolations { invariantId description severity nodes { id label name } }\n  graph {\n    nodes { id label name internetExposed crownJewel runtimeAlert }\n    edges { type from to probability attack { id tactic } }\n  }\n}",
+								"query": "query Dashboard {\n  posture { criticalPaths runtimeConfirmed policyViolations nodes edges }\n  attackPaths {\n    id\n    score\n    runtimeConfirmed\n    directAccess\n    nodes { id label name internetExposed crownJewel crownJewelBasis classification secretsScrubbed runtimeAlert severity cvss }\n    priority\n    priorityLabel\n    priorityReason\n    steps { edgeType from to probability attack { id name tactic } }\n    remediations { title kind filename rationale content cut { from to type } }\n  }\n  invariantViolations { invariantId description severity nodes { id label name } }\n  graph {\n    nodes { id label name internetExposed crownJewel runtimeAlert }\n    edges { type from to probability attack { id tactic } }\n    total\n  }\n}",
 								"variables": ""
 							}
 						},
-						"description": "Everything the dashboard polls: posture, ranked attack paths with kill chain + generated remediations, policy violations, and the full graph. Paths are computed by an in-process Dijkstra by default; set ANALYZER_DB_PATHS=true to compute them in-database (AGE Cypher, safe-railed, bounded by ANALYZER_MAX_HOPS)."
+						"description": "Everything the dashboard polls: posture, ranked attack paths with kill chain + generated remediations, policy violations, and the graph - at most 10,000 nodes a page, with `total` saying how many there are (see 'Environment graph'). Paths are computed by an in-process Dijkstra by default; set ANALYZER_DB_PATHS=true to compute them in-database (AGE Cypher, safe-railed, bounded by ANALYZER_MAX_HOPS)."
 					}
 				},
 				{
@@ -898,11 +899,41 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ status { version passes paths analyzedAt prunedNodes prunedEdges lastPrunedAt } }",
+								"query": "{ status { version passes fingerprint paths analyzedAt prunedNodes prunedEdges lastPrunedAt } }",
 								"variables": ""
 							}
 						},
-						"description": "Cheap analysis fingerprint. Clients poll this every few seconds and only refetch the full dashboard when version/passes change, instead of re-pulling the whole graph."
+						"description": "Cheap analysis fingerprint. Clients poll this every few seconds and only refetch the full dashboard when fingerprint changes, instead of re-pulling the whole graph. On a database-backed graph fingerprint is the graph version the served pass read, the same on every replica serving it, so a client behind a load balancer does not refetch on every poll; it is empty before the first pass, and version:passes is the fallback then. It describes the latest complete pass and moves once per pass, when its risk simulation lands, so a refetch gets paths, violations and risk from one pass. prVerdict gets each pass before its simulation, so its analysedAt can be one pass ahead of analyzedAt here."
+					},
+					"response": []
+				},
+				{
+					"name": "Engine version (which release answers)",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": {
+							"raw": "{{apiUrl}}/graphql",
+							"host": [
+								"{{apiUrl}}"
+							],
+							"path": [
+								"graphql"
+							]
+						},
+						"body": {
+							"mode": "graphql",
+							"graphql": {
+								"query": "{ engine { version } }",
+								"variables": ""
+							}
+						},
+						"description": "Which release the engine runs: the release tag (vX.Y.Z) of a published build, otherwise the module version or the VCS revision it was built from, or \"dev\". The same string as `perspectivegraph version` and perspectivegraph_build_info, readable by any role; the dashboard shows it at the foot of every page."
 					},
 					"response": []
 				},
@@ -928,11 +959,11 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "query($slug:String!,$sha:String!){ prVerdict(slug:$slug,sha:$sha){ analysed criticalPaths analysedAt paths{ id score priority nodes{ name label } } } }",
+								"query": "query($slug:String!,$sha:String!){ prVerdict(slug:$slug,sha:$sha){ analysed criticalPaths analysedAt attribution routes{ pathId counts change previousScore } paths{ id score priority nodes{ name label } } } }",
 								"variables": "{\n\t\"slug\": \"owner/name\",\n\t\"sha\": \"REPLACE_WITH_COMMIT_SHA\"\n}"
 							}
 						},
-						"description": "What the engine says about ONE commit, for a CI merge gate. This is the query behind `perspectivegraph gate` and the GitHub Action.\n\nIt reports THREE states, not two, and the third is why it exists:\n\n- `analysed: true`, `criticalPaths: 0` - clean. The engine looked and found nothing.\n- `analysed: true`, `criticalPaths: N` - blocked. N critical paths run through this commit, listed in `paths`.\n- `analysed: false` - UNKNOWN. Nothing carrying this commit ever reached the graph. This is NOT clean: a pipeline whose scanner output never arrived would otherwise get the same green light as one that is genuinely safe, which is the silent false negative this product exists to make visible.\n\n`analysedAt` dates the pass that produced `criticalPaths`. A gate must ignore a verdict older than its own ingest - the commit can already be in the graph while the paths still describe the estate as it was before it arrived, and that reads as zero paths.\n\nThe commit gets into the graph via the `slug` and `sha` query parameters on the ingest webhooks (see 'Ingest - scanner webhooks'). Without them nothing is stamped and every verdict here is UNKNOWN."
+						"description": "What the engine says about ONE commit, for a CI merge gate. This is the query behind `perspectivegraph gate` and the GitHub Action.\n\nIt reports THREE states, not two, and the third is why it exists:\n\n- `analysed: true`, `criticalPaths: 0` - clean. The engine looked and found nothing.\n- `analysed: true`, `criticalPaths: N` - blocked. N critical paths run through this commit, listed in `paths`.\n- `analysed: false` - UNKNOWN. The engine's latest pass has not seen this commit: nothing carrying it reached the graph, or it arrived after that pass read the graph and the next pass will see it. This is NOT clean: a pipeline whose scanner output never arrived would otherwise get the same green light as one that is genuinely safe, which is the silent false negative this product exists to make visible.\n\n`analysedAt` is when the pass that produced `criticalPaths` read the graph, and `analysed`, `criticalPaths` and `paths` all come from that one pass. A gate must ignore a verdict dated before its own ingest was applied - a pass that read the graph earlier saw the estate as it was before, or only part of the report, and that can read as zero paths.\n\nThe commit gets into the graph via the `slug` and `sha` query parameters on the ingest webhooks (see 'Ingest - scanner webhooks'). Without them nothing is stamped and every verdict here is UNKNOWN.\n\n`attribution` and `routes` say how each of `paths` stands with the commit under the rule the engine's own commit status uses (PR_ATTRIBUTION): `counts` true for the routes that turn the status red, `change` introduced, worsened, later or recorded for those, preexisting for a route that was there before the commit. `criticalPaths` stays the per-commit count. The dashboard's page for a commit (#verdict/<owner>/<repo>/<sha>, where a check's Details link goes when DASHBOARD_URL is set) reads them."
 					},
 					"response": []
 				},
@@ -983,7 +1014,7 @@
 								}
 							]
 						},
-						"description": "The merge gate's default question since 1.22: what does THIS change add to the estate's attack paths? This is the call behind `perspectivegraph gate` and the GitHub Action.\n\nThe body is the scanner report, the query the same parameters the ingest webhook takes. The engine parses it with the same collector, applies it through the same normalizer to an in-memory COPY of the graph, and compares the critical paths: a route between an entry and a sensitive asset that did not exist before is `introduced`, one that became likelier is `worsened` (with `previousScore`). Those are `paths` and `criticalPaths`. Routes that were there before and merely run through what the change touches are counted in `preexisting` and do not block. NOTHING is written - send the report to the ingest webhook as well if the live graph should record it.\n\n`analysed: false` is UNKNOWN, as with prVerdict: nothing in the report carried this commit. `reachable: false` means none of the change's assets can be reached from an attack seed - fine for a service not deployed, otherwise usually a scan naming the image differently from the workload. `recorded: true` means the engine already held this commit, so routes through it count per commit (`change: recorded`).\n\nNeeds the bearer token (set apiToken); refused to anonymous callers on a public instance. Run the Trivy ingest request first to see a rescan of the same image come back clean with `preexisting` > 0."
+						"description": "The merge gate's default question since 1.22: what does THIS change add to the estate's attack paths? This is the call behind `perspectivegraph gate` and the GitHub Action.\n\nThe body is the scanner report, the query the same parameters the ingest webhook takes. The engine parses it with the same collector, applies it through the same normalizer to an in-memory COPY of the graph, and compares the critical paths: a route between an entry and a sensitive asset that did not exist before is `introduced`, one that became likelier is `worsened` (with `previousScore`). Those are `paths` and `criticalPaths`. Routes that were there before and merely run through what the change touches are counted in `preexisting` and do not block. NOTHING is written - send the report to the ingest webhook as well if the live graph should record it.\n\n`analysed: false` is UNKNOWN, as with prVerdict: nothing in the report carried this commit. `reachable: false` means none of the change's assets can be reached from an attack seed - fine for a service not deployed, otherwise usually a scan naming the image differently from the workload. `recorded: true` means the engine already held this commit, so routes through it count per commit (`change: recorded`).\n\nNeeds the bearer token (set apiToken); refused to anonymous callers on a public instance. Run the Trivy ingest request first to see a rescan of the same image come back clean with `preexisting` > 0.\n\nThe report is read, and the change compared, in the engine's compute pool, shared with its other heavy analyses: a request that finds no slot free for 20 s is answered 503, and so is one whose reading and comparison are not done 45 s after it arrived - never a verdict from work left half done. The gate reports either as an error, which fails the build."
 					},
 					"response": []
 				},
@@ -1039,7 +1070,7 @@
 								}
 							]
 						},
-						"description": "The same question asked of a Terraform plan, before anything is deployed. The body is the plan as `terraform show -json <planfile>` writes it. The plan carries the state it starts from (prior_state) and the state it would leave (planned_values); the engine adds the first to a copy of its graph and applies the second, each written in the shapes the AWS API returns and read by the collectors that read a live account - so a planned instance is judged exposed, and keyed, exactly as a running one.\n\nIn this example web-1 already has a public address in a subnet routed to an internet gateway, and its role is account administrator; its group admits only 10.0.0.0/8. The plan opens SSH to 0.0.0.0/0: the route web-1 -> web -> account-admin is `introduced`.\n\nA value known only after apply - a bucket policy naming the ARN of a bucket the same plan creates - is listed in `incomplete`, and a gate that finds no route reads that as UNKNOWN, not clean. So is what the plan opens of a security group, subnet or route table it did not create: the engine's graph does not hold security groups, so what else uses sg-0a1 is not in view, and `incomplete` names it - here beside the route found, which still blocks. The gate in local mode with `-aws-region` lays the plan over the account's own network instead, and needs no such note. Plans are the gate's alone: /ingest/terraform does not exist, because a plan describes what is not deployed yet."
+						"description": "The same question asked of a Terraform plan, before anything is deployed. The body is the plan as `terraform show -json <planfile>` writes it. The plan carries the state it starts from (prior_state) and the state it would leave (planned_values); the engine adds the first to a copy of its graph and applies the second, each written in the shapes the AWS API returns and read by the collectors that read a live account - so a planned instance is judged exposed, and keyed, exactly as a running one. A value left to apply is followed through the references it is built from - to the plan's resources and data sources, its variables, and the constants a module is called with or returns; a sensitive variable or output is never read. A role's inline policies are read as the plan holds them, whether its configuration writes them - in a `dynamic` block too - or they were put on it otherwise. What AWS and the provider add on apply is read as they will add it: an instance launched in a subnet that gives IPv6 addresses on creation has an IPv6 address, and a resource's tags include the ones its provider adds (`default_tags`, held in `tags_all`). An instance launched in no security group is in its VPC's default one, which the plan does not describe: its groups are listed in `incomplete`.\n\nIn this example web-1 already has a public address in a subnet routed to an internet gateway, and its role is account administrator; its group admits only 10.0.0.0/8. The plan opens SSH to 0.0.0.0/0: the route web-1 -> web -> account-admin is `introduced`.\n\nA value known only after apply - a bucket policy naming the ARN of a bucket the same plan creates; a reference by `count.index` or `each.key` to a resource the plan creates several of, which Terraform writes as the whole resource; the subnets of a network ACL or the managed policies of a role not named one at a time, where the ACL or a policy that denies could close a route; or a list of groups, subnets or policies with a reference the reader cannot follow to what it will hold; or a list of a resource the plan changes in place - an instance's groups, a group's rules, a route table's routes, a role's managed policies - written from a value known only after apply as a whole, which the provider plans as the list the resource has; or any other value the reader needs that the configuration writes from references, or in a `dynamic` block, which the plan's configuration leaves out with what it is written from - a route table's routes, an ECS service's network, a listener's actions, a default network ACL's entries; or a name written as a literal that matches none of the plan's resources while one of that type has its name known only after apply - is listed in `incomplete`, and a gate that finds no route reads that as UNKNOWN, not clean. So is what the plan opens of a security group, subnet or route table it did not create: the engine's graph does not hold security groups, so what else uses sg-0a1 is not in view, and `incomplete` names it - here beside the route found, which still blocks. So, where a route rests on it, is what the plan uses and does not hold - the rules of another configuration's security group, the routes of its route table, the role or the policy it defines: the change is judged a second time with each taken for the most it could be, and where a route opens only then, `incomplete` names what it rests on: the route itself is neither shown in `paths` nor counted. The graph settles a function, a bucket, or a role the plan names as such, that it describes, and whether the internet reaches an asset the plan leaves as it was. The gate in local mode with `-aws-region` lays the plan over the account's own network instead, and needs few such notes. Plans are the gate's alone: /ingest/terraform does not exist, because a plan describes what is not deployed yet.\n\nA plan is never answered from a part of it. One that Terraform stopped making on an error (`errored`) is refused with 400, and so is one whose references would take the reader more steps than its size allows - one for every two of its bytes; a reading under way stops when the request's time runs out (503) or its caller goes away."
 					},
 					"response": []
 				},
@@ -1488,7 +1519,7 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ labRuns { lab title command region engine ranAt cost agreed disagreed unsettled checks { case question referee aws engine verdict note } } }",
+								"query": "{ labRuns { lab title authority command region engine ranAt cost agreed disagreed unsettled checks { case question referee aws answer engine verdict note } } }",
 								"variables": ""
 							}
 						},
@@ -1547,11 +1578,40 @@
 						"body": {
 							"mode": "graphql",
 							"graphql": {
-								"query": "{ graph { nodes { id label name internetExposed exposedPorts exposedManagementPorts crownJewel runtimeAlert severity cvss } edges { type from to probability attack { id tactic } } } }",
+								"query": "{ graph { nodes { id label name internetExposed exposedPorts exposedManagementPorts crownJewel runtimeAlert severity cvss } edges { type from to probability attack { id tactic } } total } }",
 								"variables": ""
 							}
 						},
-						"description": "The full node/edge view the graph canvas renders."
+						"description": "The node/edge view the graph canvas renders. It is paged: at most 10,000 nodes come back, by id, unless `limit` asks for fewer, and `offset` reads the next page; `total` says how many nodes the scope holds, so a client can tell a whole graph from a first page. The edges are the ones between the nodes returned."
+					}
+				},
+				{
+					"name": "Graph around a route",
+					"request": {
+						"method": "POST",
+						"header": [
+							{
+								"key": "Content-Type",
+								"value": "application/json"
+							}
+						],
+						"url": {
+							"raw": "{{apiUrl}}/graphql",
+							"host": [
+								"{{apiUrl}}"
+							],
+							"path": [
+								"graphql"
+							]
+						},
+						"body": {
+							"mode": "graphql",
+							"graphql": {
+								"query": "query($around:[String!]){ graph(around:$around){ nodes { id label name internetExposed crownJewel runtimeAlert } edges { type from to probability attack { id tactic } } total } }",
+								"variables": "{\n\t\"around\": [\"LoadBalancer:edge-alb\", \"Container:ba8322df0e416b02\"]\n}"
+							}
+						},
+						"description": "What the dashboard asks for when it shows one route on the graph: the nodes named in `around` - pass the ids of an attack path's nodes - and every node one hop from them, with the edges between those. The named nodes always come back; the neighbours fill up to the page size, by id. `total` is the size of the whole scope, for the dashboard's \"11 of 20 assets\". The ids here are the seeded demo's; `make seed` first."
 					}
 				},
 				{
